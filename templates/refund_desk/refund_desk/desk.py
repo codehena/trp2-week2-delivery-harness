@@ -29,8 +29,14 @@ from datetime import date, datetime, timezone
 from typing import Any
 
 from refund_desk import replies
-from refund_desk.engine import apply_replacement_fallback, ask_identification, decide, with_approval
-from refund_desk.extract import Extractor
+from refund_desk.engine import (
+    apply_replacement_fallback,
+    ask_identification,
+    cap_to_requested,
+    decide,
+    with_approval,
+)
+from refund_desk.extract import Extractor, requested_amount_cents
 from refund_desk.model import SHIPPING, Decision, Order
 from refund_desk.money import fmt
 from refund_desk.policy import PolicyBook, PolicyVersion, parse_time
@@ -233,6 +239,10 @@ class RefundDesk:
             email, ticket.customer_id or order.customer_id, policy.repeat_returns_days
         )
         decision = decide(order, reading.request, recent_returns=recent, opened_on=opened_at.date(), policy=policy)
+        requested = requested_amount_cents(ticket.text)
+        if requested:
+            decision = cap_to_requested(decision, requested, policy)
+            context["requested_cents"] = requested
         context.update(
             {
                 "order_id": order.order_id,

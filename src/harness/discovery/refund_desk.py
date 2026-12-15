@@ -79,8 +79,9 @@ PARAMS: dict[str, dict[str, Any]] = {
     "refund_window_days": {"default": 30, "rule": "R1"},
     "late_window_end_days": {"default": 60, "rule": "R2"},
     "defect_cover_days": {"default": 365, "rule": "R3"},
-    "label_fee_cents": {"default": 800, "rule": "R5"},
-    "incomplete_deduction_pct": {"default": 15, "rule": "R7"},
+    # A deduction nobody stated is not taken: these fall back to 0, not the playbook value.
+    "label_fee_cents": {"default": 800, "rule": "R5", "unstated": 0},
+    "incomplete_deduction_pct": {"default": 15, "rule": "R7", "unstated": 0},
     "approval_limit_cents": {"default": 25000, "rule": "R10"},
     "repeat_returns_limit": {"default": 3, "rule": "R11"},
     "repeat_returns_days": {"default": 90, "rule": "R11"},
@@ -171,8 +172,43 @@ async def discover(
                                  "product_id": order["product_id"], "qa_id": exchange.qa_id, "persona": persona,
                                  "persona_name": people.get(persona, persona), "question": question,
                                  "answer": exchange.answer, "asked_at": exchange.asked_at}) + "\n")
+    exchanges += await read_policy_pages(world, order, log_path, stage)
     stage.detail.update({"questions": len(exchanges), "people": sorted(available), "log": str(log_path)})
     return exchanges
+
+
+async def read_policy_pages(world: WorldClient, order: dict[str, Any], log_path: Path, stage: StageRun) -> list[Exchange]:
+    """The client's written policy, when the world publishes it (policy_list / policy_read). Each page
+    becomes a source like an answer, so a value it states counts as stated (with the page as its quote)."""
+    try:
+        listed = await world.call("policy_list", {})
+    except Exception as exc:  # noqa: BLE001 - this world has no policy pages
+        stage.detail["policy_pages"] = f"none ({str(exc)[:80]})"
+        return []
+    items = listed if isinstance(listed, list) else (
+        listed.get("policies") or listed.get("pages") or listed.get("items")
+        or (listed.get("response") or {}).get("policies") or [] if isinstance(listed, dict) else []
+    )
+    pages: list[Exchange] = []
+    for n, item in enumerate(items[:6], start=1):
+        page_id = item if isinstance(item, str) else (item.get("id") or item.get("policy_id") or item.get("slug"))
+        if not page_id:
+            continue
+        try:
+            raw = await world.call_fitted("policy_read", {"policy_id": page_id, "id": page_id, "slug": page_id})
+        except Exception as exc:  # noqa: BLE001
+            stage.detail.setdefault("unanswered", []).append({"policy": page_id, "error": str(exc)[:200]})
+            continue
+        text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+        exchange = Exchange(f"policy:{page_id}", f"policy_read {page_id}", text[:20000], time.time(), f"p{n:02d}")
+        pages.append(exchange)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"order_id": order["order_id"], "run_id": order.get("run_id"),
+                                 "product_id": order["product_id"], "qa_id": exchange.qa_id,
+                                 "persona": exchange.persona, "question": exchange.question,
+                                 "answer": exchange.answer, "asked_at": exchange.asked_at}) + "\n")
+    stage.detail["policy_pages"] = [e.persona for e in pages]
+    return pages
 
 
 MOLD_SYSTEM = """You turn a client's answers into policy parameters for a returns desk. Use ONLY what the
@@ -255,6 +291,9 @@ def build_mold(
         elif stated is not None:
             params[name] = {"value": spec["default"], "source": "conversation", "qa_ids": stated[0],
                             "quote": stated[1], "rule": spec["rule"], "read_by": "pattern"}
+        elif "unstated" in spec:
+            params[name] = {"value": spec["unstated"], "source": "DEFAULT", "rule": spec["rule"],
+                            "reason": "no answer or policy page states this deduction, so none is taken"}
         else:
             params[name] = {"value": spec["default"], "source": "DEFAULT", "rule": spec["rule"],
                             "reason": "not stated in any answer; playbook value from the written policy"}

@@ -319,3 +319,26 @@ def test_gate_is_reused_only_for_identical_code(tmp_path):
     assert code_digest(tmp_path / "a") == code_digest(tmp_path / "b")  # policy data differs, code does not
     (tmp_path / "b" / "refund_desk" / "x.py").write_text("x = 2\n")
     assert code_digest(tmp_path / "a") != code_digest(tmp_path / "b")
+
+
+def test_inner_service_envelope_is_unwrapped():
+    from harness.world.client import unwrap_envelope
+
+    wrapped = {"ok": True, "error": None, "grade": None, "data": {
+        "status": "ok", "replayed": False, "tool": "payments_get",
+        "response": {"order_id": "CKO-1", "paid": 1000}}}
+    assert unwrap_envelope("payments_get", wrapped) == {"order_id": "CKO-1", "paid": 1000}
+
+
+def test_unstated_deductions_default_to_zero():
+    from harness.discovery.refund_desk import Exchange, build_mold
+
+    order = {"order_id": "o", "product_id": "p", "client_name": "Shop", "request_text": "refund what they ask"}
+    quiet = build_mold(order, [Exchange("sam", "q", "Ask me anything.", 0.0, "q01")], {}, "policy-v1")
+    params = quiet["policy"]["versions"][0]["params"]
+    assert params["label_fee_cents"]["value"] == 0 and params["incomplete_deduction_pct"]["value"] == 0
+    page = Exchange("policy:returns", "policy_read returns",
+                    "R5: an $8 label fee is deducted once per return. R7: 15% off incomplete kits.", 0.0, "p01")
+    halden = build_mold(order, [page], {}, "policy-v1")["policy"]["versions"][0]["params"]
+    assert halden["label_fee_cents"]["value"] == 800 and halden["label_fee_cents"]["source"] == "conversation"
+    assert halden["incomplete_deduction_pct"]["value"] == 15

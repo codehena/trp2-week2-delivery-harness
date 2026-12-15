@@ -251,3 +251,32 @@ def with_approval(decision: Decision, policy: PolicyVersion) -> Decision:
         rules = set(decision.rules) | {"R10"}
         return replace(decision, needs_approval=True, approval_amount_cents=biggest, rules=_sorted_rules(rules))
     return replace(decision, needs_approval=False, approval_amount_cents=0)
+
+
+def cap_to_requested(decision: Decision, requested_cents: int | None, policy: PolicyVersion) -> Decision:
+    """Never refund more than the customer asked for. Only a plain refund is capped (not credit,
+    replacement or an offer), and approval is re-checked on the capped amount."""
+    if (
+        decision.kind != "act"
+        or not requested_cents
+        or requested_cents >= decision.refund_cents
+        or decision.credit_cents
+        or decision.offer_credit_cents
+        or decision.replacement_line_ids
+    ):
+        return decision
+    left, allocation = requested_cents, []
+    for line_id, cents in decision.refund_allocation:
+        take = min(cents, left)
+        left -= take
+        if take > 0:
+            allocation.append((line_id, take))
+    reason = f"capped at the {requested_cents / 100:.2f} the customer asked for"
+    capped = replace(
+        decision,
+        refund_cents=requested_cents,
+        refund_allocation=tuple(allocation),
+        rules=_sorted_rules(set(decision.rules) - {"R10"}),
+        reason=f"{decision.reason}; {reason}" if decision.reason else reason,
+    )
+    return with_approval(capped, policy)

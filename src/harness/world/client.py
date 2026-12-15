@@ -30,7 +30,10 @@ def unwrap_envelope(tool: str, payload: Any) -> Any:
             if isinstance(error, dict):
                 raise WorldError(f"{tool} error: {error.get('code', 'error')}: {error.get('message', '')}")
             raise WorldError(f"{tool} error: {error}")
-        return payload.get("data")
+        payload = payload.get("data")
+    if isinstance(payload, dict) and "response" in payload and "tool" in payload and "replayed" in payload:
+        # Service tools answer {"status", "replayed", "response", "tool"}: the response is the data.
+        return payload["response"]
     return payload
 
 

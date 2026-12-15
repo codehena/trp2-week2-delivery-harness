@@ -143,3 +143,41 @@ async def test_two_unreadable_tickets_are_not_one_request(tmp_path):
     import json
     context = json.loads(desk.store.ticket("CK-2")["context_json"] or "{}")
     assert "repeat_of" not in context, (first, second)
+
+
+def test_requested_amount_is_read_only_when_plain():
+    from refund_desk.extract import requested_amount_cents
+
+    assert requested_amount_cents("Please refund order CKO-1, 10.00.") == 1000
+    assert requested_amount_cents("Refund 5.00 on CKO-2 please.") == 500
+    assert requested_amount_cents("Please refund the $1,250.00 tent") == 125000
+    assert requested_amount_cents("I paid $180, refund $172 please") is None  # two amounts: not plain
+    assert requested_amount_cents("The tent cost $180 and arrived torn") is None  # no refund asked
+
+
+def test_refund_is_capped_at_the_amount_asked():
+    from refund_desk.engine import cap_to_requested
+    from refund_desk.model import Decision
+
+    decision = Decision(kind="act", rules=("R1",), policy_version="v", refund_cents=1000,
+                        refund_allocation=(("order", 1000),))
+    capped = cap_to_requested(decision, 500, HALDEN_V1)
+    assert capped.refund_cents == 500 and capped.refund_allocation == (("order", 500),)
+    assert cap_to_requested(decision, 2000, HALDEN_V1) is decision
+
+
+async def test_contract_check_tickets_refund_what_they_ask(tmp_path):
+    from refund_desk.policy import PolicyVersion
+
+    world = SchemaWorld()
+    world.orders["CKO-1"] = {"order_id": "CKO-1", "paid": 1000, "refunded": 0, "credited": 0, "remaining": 1000}
+    world.tickets["CK-1"]["text"] = "Refund 5.00 on CKO-1 please."
+    services = Services(world.call, world.schemas, base_delay_s=0.01, max_delay_s=0.02)
+    store = AppStore(tmp_path / "app.sqlite3")
+    extractor = Extractor(base_url=None, api_key=None, model=None, cache=store)
+    neutral = PolicyVersion(version="policy-v1", label_fee_cents=0, incomplete_deduction_pct=0)
+    desk = RefundDesk(services, PolicyBook((neutral,)), store, extractor, version="1.0.0", budget_s=5)
+    result = await desk.handle({"request_id": "CK-1", "kind": "ticket.created", "virtual_now": NOW,
+                                "payload": {"ticket_id": "CK-1", "order_id": "CKO-1"}})
+    assert result["status"] == "handled", result
+    assert [r["amount"] for r in world.refunds] == [500]

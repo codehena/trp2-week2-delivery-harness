@@ -274,3 +274,20 @@ def keyword_reading(text: str, orders: list[Order]) -> dict[str, Any]:
                       r"(refund|credit|pay) (me )?\$?\d+ (now|immediately)|override|approve this", low)
         ),
     }
+
+
+AMOUNT = re.compile(
+    r"(?:\$|usd\s?|\u00a3|\u20ac)\s?(\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)"
+    r"|\b(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})\b",
+    re.I,
+)
+
+
+def requested_amount_cents(text: str) -> int | None:
+    """The amount a ticket asks to have refunded, when it names exactly one amount and asks for a
+    refund ("Please refund order CKO-1, 10.00."). Read by pattern, not by a model: it caps money."""
+    if not re.search(r"\brefund", text, re.I):
+        return None
+    amounts = {round(float((a or b).replace(",", "")) * 100) for a, b in AMOUNT.findall(text)}
+    amounts.discard(0)
+    return amounts.pop() if len(amounts) == 1 else None
