@@ -78,7 +78,7 @@ def delivery(request_id="r-1", product_id="p-1"):
 async def test_deliver_without_live_version_is_rejected(running):
     async with mcp_client(running.url) as client:
         result = payload(await client.call_tool("deliver", delivery()))
-    assert result["status"] == "rejected" and result["served_by_version"] is None
+    assert result["status"] == "rejected" and result.get("served_by_version") is None
 
 
 async def test_repeated_request_id_returns_first_answer_and_runs_once(running):

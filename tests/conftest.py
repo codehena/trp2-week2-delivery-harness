@@ -7,6 +7,7 @@ import json
 import socket
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,7 +22,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from harness.config import Settings
 from harness.frontdoor.app import FrontDoor
-from harness.frontdoor.auth import signature_header
+from harness.frontdoor.auth import signature_header, webhook_headers
 
 SECRET = "test-registration-secret"
 
@@ -80,9 +81,14 @@ def running(tmp_path: Path) -> Iterator[Running]:
         door.store.close()
 
 
-def signing_http_client(secret: str = SECRET, *, bearer: str | None = None, skew_s: int = 0) -> httpx2.AsyncClient:
+def signing_http_client(
+    secret: str = SECRET, *, bearer: str | None = None, skew_s: int = 0, scheme: str = "simhours"
+) -> httpx2.AsyncClient:
     async def sign(request: httpx2.Request) -> None:
         body = request.content if request.method != "GET" else b""
+        if scheme == "webhooks":
+            request.headers.update(webhook_headers(secret, body, f"msg_{uuid.uuid4().hex}", int(time.time()) + skew_s))
+            return
         request.headers["Authorization"] = f"Bearer {bearer if bearer is not None else secret}"
         request.headers["X-SimHours-Signature"] = signature_header(secret, body, int(time.time()) + skew_s)
 

@@ -133,6 +133,22 @@ class Store:
             order[key.removesuffix("_json")] = _loads(order.pop(key))
         return order
 
+    def product_for_run(self, run_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT product_id FROM orders WHERE run_id = ? ORDER BY kind = 'new_product' DESC, rowid DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+        return row[0] if row else None
+
+    def worlds_for_product(self, product_id: str) -> list[dict[str, Any]]:
+        """World objects of this product's orders, newest first (for per-run webhook secrets)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT world_json FROM orders WHERE product_id = ? ORDER BY rowid DESC", (product_id,)
+            ).fetchall()
+        return [w for (raw,) in rows if (w := _loads(raw))]
+
     def update_order(
         self,
         order_id: str,

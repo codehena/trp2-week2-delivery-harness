@@ -1,8 +1,10 @@
 """The front door: an MCP server implementing Factory contract v1.
 
-Tools: describe, submit_order, order_status, deliver. Every HTTP call is checked by
-SimHoursAuthMiddleware (Bearer + HMAC signature) before the MCP layer sees it. The MCP endpoint is
-/mcp (Streamable HTTP, stateless, JSON responses); /healthz is open for liveness checks.
+Tools: describe, submit_order, order_status, deliver. Two transports reach the same tools:
+- HTTPS: every call is checked by SimHoursAuthMiddleware (Standard Webhooks or Bearer + HMAC) before
+  the MCP layer sees it. The MCP endpoint is /mcp (Streamable HTTP, stateless, JSON responses);
+  /healthz is open; /hooks/<product_id> takes world webhooks signed with the run's webhook_secret.
+- Relay: with SIMHOURS_RELAY_KEY set, the harness polls Sim Hours' relay instead (harness.frontdoor.relay).
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import uvicorn
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_serializer
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -28,7 +30,7 @@ from starlette.routing import Mount, Route
 from starlette.types import ASGIApp
 
 from harness.config import CONTRACT_VERSION, HARNESS_NAME, HARNESS_VERSION, Settings, load_settings
-from harness.frontdoor.auth import SimHoursAuthMiddleware
+from harness.frontdoor.auth import SimHoursAuthMiddleware, verify_standard_webhook
 from harness.deploy.supervisor import Supervisor
 from harness.orders.pipeline import OrderPipeline
 from harness.orders.worker import OrderWorker, Pipeline
@@ -48,7 +50,18 @@ class World(BaseModel):
     mcp_url: str
     factory_token: str
     app_token: str | None = None
+    webhook_secret: str | None = None
+    inbound_url: str | None = None
+    inbound_secret: str | None = None
     expires_at: str | None = None
+
+
+class OmitNone(BaseModel):
+    """Optional fields with no value are left out: Sim Hours' output schemas type them as strings, not null."""
+
+    @model_serializer(mode="wrap")
+    def _omit_none(self, handler: Any) -> dict[str, Any]:
+        return {k: v for k, v in handler(self).items() if v is not None}
 
 
 class DescribeResult(BaseModel):
@@ -66,14 +79,14 @@ class SubmitOrderResult(BaseModel):
     message: str
 
 
-class OrderStatusResult(BaseModel):
+class OrderStatusResult(OmitNone):
     state: Literal["queued", "discovering", "building", "testing", "deploying", "live", "failed"]
     stage: str | None = None
     note: str | None = None
-    release: dict[str, Any] | None = None
+    release: str | None = None
 
 
-class DeliverResult(BaseModel):
+class DeliverResult(OmitNone):
     request_id: str
     status: Literal["handled", "deferred", "rejected"]
     served_by_version: str | None = None
@@ -212,7 +225,10 @@ class FrontDoor:
                 calls.write("order_status", {"order_id": order_id}, None, started, "unknown order")
                 raise ToolError(f"unknown order_id {order_id!r}")
             result = OrderStatusResult(
-                state=order["state"], stage=order["stage"], note=order["note"], release=order["release"]
+                state=order["state"],
+                stage=order["stage"],
+                note=order["note"],
+                release=(order["release"] or {}).get("version") if order["release"] else None,
             )
             calls.write("order_status", {"order_id": order_id}, result.model_dump(), started)
             return result
@@ -240,6 +256,39 @@ class FrontDoor:
 
         return mcp
 
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Run one contract tool in-process (the relay uses this). ToolError propagates."""
+        if name not in ("describe", "submit_order", "order_status", "deliver"):
+            raise ToolError(f"unknown tool {name!r}")
+        result = await self.mcp.call_tool(name, arguments or {})
+        if getattr(result, "is_error", False):
+            text = " ".join(getattr(c, "text", "") for c in (result.content or []))
+            raise ToolError(text or f"{name} failed")
+        if result.structured_content is not None:
+            data = result.structured_content
+            data = data.get("result", data) if set(data) == {"result"} else data
+        else:
+            data = json.loads(result.content[0].text) if result.content else {}
+        return {k: v for k, v in data.items() if v is not None} if isinstance(data, dict) else data
+
+    async def world_webhook(
+        self, *, webhook_id: str, envelope: dict[str, Any], product_id: str | None = None, run_id: str | None = None
+    ) -> dict[str, Any]:
+        """A world event (approval.decided, refund.settled) for a product's app. Same webhook-id, same answer."""
+        pid = product_id or (self.store.product_for_run(run_id) if run_id else None)
+        if not pid:
+            return {"status": "rejected", "summary": f"no product for run {run_id!r}"}
+        delivery = {
+            "product_id": pid,
+            "request_id": f"webhook:{webhook_id}",
+            "kind": str(envelope.get("type") or "webhook"),
+            "virtual_now": envelope.get("timestamp"),
+            "payload": {**envelope, "event_id": webhook_id},
+        }
+        response = await self.router.deliver(delivery)
+        self.calls.write("webhook", delivery, response, time.time())
+        return response
+
     def asgi_app(self) -> ASGIApp:
         mcp_app = self.mcp.streamable_http_app(
             stateless_http=True,
@@ -251,30 +300,70 @@ class FrontDoor:
         async def healthz(_: Request) -> JSONResponse:
             return JSONResponse({"ok": True, "name": HARNESS_NAME, "version": HARNESS_VERSION})
 
+        async def hooks(request: Request) -> JSONResponse:
+            pid = request.path_params["product_id"]
+            body = await request.body()
+            headers = {k.lower(): v for k, v in request.headers.items()}
+            secrets = [w.get("webhook_secret") for w in self.store.worlds_for_product(pid) if w.get("webhook_secret")]
+            checks = [
+                verify_standard_webhook(
+                    secret=secret,
+                    msg_id=headers.get("webhook-id"),
+                    timestamp=headers.get("webhook-timestamp"),
+                    signature=headers.get("webhook-signature"),
+                    body=body,
+                    tolerance_s=self.settings.signature_tolerance_s,
+                )
+                for secret in secrets
+            ]
+            if not any(check.ok for check in checks):
+                reason = checks[0].reason if checks else f"no webhook secret known for product {pid!r}"
+                log.warning("refused webhook for %s: %s", pid, reason)
+                return JSONResponse({"error": reason}, status_code=401)
+            try:
+                envelope = json.loads(body or b"{}")
+            except ValueError:
+                return JSONResponse({"error": "body is not JSON"}, status_code=400)
+            result = await self.world_webhook(webhook_id=headers["webhook-id"], envelope=envelope, product_id=pid)
+            return JSONResponse(result)
+
         @contextlib.asynccontextmanager
         async def lifespan(_: Starlette) -> AsyncIterator[None]:
             async with mcp_app.router.lifespan_context(mcp_app):
                 await self.pipeline.restore()
                 self.worker.start()
+                relay = None
+                if self.settings.relay_key:
+                    from harness.frontdoor.relay import RelayLoop
+
+                    relay = RelayLoop(self, self.settings)
+                    relay.start()
                 try:
                     yield
                 finally:
+                    if relay is not None:
+                        await relay.stop()
                     await self.worker.stop()
                     await self.supervisor.stop_all()
 
-        outer = Starlette(routes=[Route("/healthz", healthz), Mount("/", app=mcp_app)], lifespan=lifespan)
+        outer = Starlette(routes=[Route("/healthz", healthz), Route("/hooks/{product_id}", hooks, methods=["POST"]), Mount("/", app=mcp_app)], lifespan=lifespan)
         return SimHoursAuthMiddleware(
             outer,
             secret_getter=lambda: self.settings.registration_secret,
             tolerance_s=self.settings.signature_tolerance_s,
+            open_prefixes=("/hooks/",),
         )
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     settings = load_settings()
-    if not settings.registration_secret:
-        log.warning("SIMHOURS_REGISTRATION_SECRET is not set: every call will be refused")
+    if settings.relay_key:
+        if not settings.relay_url:
+            raise SystemExit("SIMHOURS_RELAY_KEY is set but SIMHOURS_RELAY_URL (or SIMHOURS_BASE_URL) is not")
+        log.info("transport: relay via %s", settings.relay_url)
+    elif not settings.registration_secret:
+        log.warning("SIMHOURS_SIGNING_SECRET / SIMHOURS_REGISTRATION_SECRET is not set: every call will be refused")
     app = FrontDoor(settings).asgi_app()
     uvicorn.run(app, host=settings.host, port=settings.port, log_level="info")
 

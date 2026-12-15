@@ -1,0 +1,244 @@
+"""Relay transport: the harness reaches out to Sim Hours instead of Sim Hours calling in.
+
+For a laptop behind NAT: no public URL, no tunnel, no signatures. The harness connects to
+https://<sim hours>/api/mcp/relay (Streamable HTTP MCP) with Authorization: Bearer <swrelay.v1...> and
+runs a few pollers, each looping:
+
+    endpoint_inbox_next(wait_s=20) -> endpoint_inbox_ack(message_id) -> handle -> endpoint_reply
+
+Item kinds: call (one of our four tools), health and probe (answered with describe), webhook (a world
+event for a product's app, e.g. approval.decided). Unacknowledged items come back after 30 s with the
+same message_id; the tools are idempotent on order_id / request_id, and webhooks on their id.
+
+Sim Hours' guide names the item kinds but not every field, so items are read leniently and every raw
+item is logged (secrets redacted) to <data_dir>/logs/relay.jsonl for checking the shapes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import TYPE_CHECKING, Any
+
+import httpx2
+from mcp import Client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.server.mcpserver.exceptions import ToolError
+
+from harness.config import Settings
+
+if TYPE_CHECKING:
+    from harness.frontdoor.app import FrontDoor
+
+log = logging.getLogger("harness.relay")
+
+CONTRACT_TOOLS = ("describe", "submit_order", "order_status", "deliver")
+MAX_OUTPUT_BYTES = 64 * 1024
+
+
+def _first(item: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if isinstance(item, dict) and item.get(key) not in (None, ""):
+            return item[key]
+    return None
+
+
+def _as_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def read_call(item: dict[str, Any]) -> tuple[str | None, dict[str, Any]]:
+    """Find (tool name, arguments) in a call item, whichever of the likely shapes it uses."""
+    candidates = [item]
+    for key in ("call", "request", "payload", "body", "message", "params", "input"):
+        nested = _as_dict(item.get(key))
+        if nested:
+            candidates.append(nested)
+            params = _as_dict(nested.get("params"))
+            if params:
+                candidates.append(params)
+    for candidate in candidates:
+        name = _first(candidate, "tool", "name", "tool_name")
+        if isinstance(name, dict):
+            name = _first(name, "name")
+        method = candidate.get("method")
+        if name is None and isinstance(method, str) and method in (*CONTRACT_TOOLS, "initialize", "tools/list"):
+            name = method
+        if isinstance(name, str) and name:
+            arguments = _as_dict(_first(candidate, "arguments", "args", "input", "params")) or {}
+            return name, arguments
+    return None, {}
+
+
+class RelayLoop:
+    def __init__(self, door: FrontDoor, settings: Settings):
+        self.door = door
+        self.settings = settings
+        self._task: asyncio.Task[None] | None = None
+        self._stopping = asyncio.Event()
+        self.log_path = settings.log_dir / "relay.jsonl"
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.handled = 0
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._run(), name="relay")
+
+    async def stop(self) -> None:
+        self._stopping.set()
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+    # ---- connection ---------------------------------------------------------------------------
+
+    async def _run(self) -> None:
+        backoff = 1.0
+        while not self._stopping.is_set():
+            try:
+                headers = {"Authorization": f"Bearer {self.settings.relay_key}"}
+                async with httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(60.0, connect=15.0)) as http:
+                    async with Client(
+                        streamable_http_client(self.settings.relay_url, http_client=http), read_timeout_seconds=60
+                    ) as client:
+                        log.info("relay connected: %s (%d pollers)", self.settings.relay_url, self.settings.relay_pollers)
+                        backoff = 1.0
+                        pollers = [
+                            asyncio.create_task(self._poll(client, n)) for n in range(self.settings.relay_pollers)
+                        ]
+                        try:
+                            done, _ = await asyncio.wait(pollers, return_when=asyncio.FIRST_EXCEPTION)
+                            for task in done:
+                                task.result()
+                        finally:
+                            for task in pollers:
+                                task.cancel()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - reconnect on anything
+                while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+                    exc = exc.exceptions[0]  # show the real cause, not "unhandled errors in a TaskGroup"
+                log.warning("relay connection lost (%s: %s); reconnecting in %.0fs", type(exc).__name__, exc, backoff)
+                self._write("connection_error", {"error": f"{type(exc).__name__}: {exc}"})
+                try:
+                    await asyncio.wait_for(self._stopping.wait(), timeout=backoff)
+                except TimeoutError:
+                    pass
+                backoff = min(backoff * 2, 30.0)
+
+    async def _poll(self, client: Client, n: int) -> None:
+        while not self._stopping.is_set():
+            result = await client.call_tool("endpoint_inbox_next", {"wait_s": 20})
+            data = _payload(result)
+            if getattr(result, "is_error", False):
+                raise RuntimeError(f"endpoint_inbox_next failed: {data}")
+            item = data.get("item") if isinstance(data, dict) else None
+            if not item:
+                continue
+            message_id = str(_first(item, "message_id", "id") or "")
+            self._write("item", item)
+            if message_id:
+                await client.call_tool("endpoint_inbox_ack", {"message_id": message_id})
+            # Handle in the background so a slow delivery does not stop this poller taking the next item.
+            asyncio.create_task(self._handle_and_reply(client, message_id, item))
+
+    # ---- one item -----------------------------------------------------------------------------
+
+    async def _handle_and_reply(self, client: Client, message_id: str, item: dict[str, Any]) -> None:
+        started = time.time()
+        output: dict[str, Any] | None = None
+        error: dict[str, Any] | None = None
+        try:
+            output = await self.handle(item)
+        except ToolError as exc:
+            error = {"code": "tool_error", "message": str(exc)[:1000]}
+        except Exception as exc:  # noqa: BLE001
+            log.exception("relay item %s failed", message_id)
+            error = {"code": "internal_error", "message": f"{type(exc).__name__}: {exc}"[:1000]}
+        if output is not None and len(json.dumps(output, default=str).encode()) > MAX_OUTPUT_BYTES:
+            output = {**output, "summary": str(output.get("summary", ""))[:2000]}
+        reply = {"message_id": message_id, **({"output": output} if error is None else {"error": error})}
+        status: Any = None
+        if message_id:
+            try:
+                result = await client.call_tool("endpoint_reply", json.loads(json.dumps(reply, default=str)))
+                status = _payload(result)
+                if getattr(result, "is_error", False) and error is not None:
+                    # The error object may only allow "code".
+                    result = await client.call_tool(
+                        "endpoint_reply", {"message_id": message_id, "error": {"code": error["code"]}}
+                    )
+                    status = _payload(result)
+            except Exception as exc:  # noqa: BLE001
+                status = f"reply failed: {type(exc).__name__}: {exc}"
+                log.warning("relay reply for %s failed: %s", message_id, exc)
+        self.handled += 1
+        self._write(
+            "reply",
+            {"message_id": message_id, "ms": round((time.time() - started) * 1000), "reply": reply, "status": status},
+        )
+
+    async def handle(self, item: dict[str, Any]) -> dict[str, Any]:
+        kind = str(_first(item, "kind", "type") or "call").lower()
+        if kind in ("health", "probe", "ping"):
+            return await self.door.call_tool("describe", {})
+        if kind == "webhook":
+            body = _as_dict(_first(item, "body", "payload", "data", "event")) or {}
+            envelope = body if "type" in body else {
+                "type": _first(item, "event_type", "webhook_type") or body.get("type"),
+                "timestamp": _first(item, "timestamp"),
+                "data": _as_dict(body.get("data")) or body,
+            }
+            webhook_id = str(
+                _first(item, "webhook_id", "event_id")
+                or _first(_as_dict(item.get("headers")), "webhook-id")
+                or _first(item, "message_id", "id")
+            )
+            run_id = _first(item, "run_id") or _first(body, "run_id")
+            product_id = _first(item, "product_id") or _first(body, "product_id")
+            return await self.door.world_webhook(
+                webhook_id=webhook_id, envelope=envelope, product_id=product_id, run_id=run_id
+            )
+        name, arguments = read_call(item)
+        if name is None:
+            raise ToolError(f"relay item of kind {kind!r} names no tool")
+        if name == "initialize":
+            return {"name": "trp2-delivery-harness", "contract_version": "1"}
+        if name == "tools/list":
+            tools = await self.door.mcp.list_tools()
+            return {"tools": [t.model_dump(by_alias=True, exclude_none=True) for t in tools]}
+        return await self.door.call_tool(name, arguments)
+
+    def _write(self, event: str, data: Any) -> None:
+        from harness.frontdoor.app import redact
+
+        entry = {"at": time.time(), "event": event, "data": redact(data)}
+        with self.log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, default=str) + "\n")
+
+
+def _payload(result: Any) -> Any:
+    structured = getattr(result, "structured_content", None)
+    if structured is not None:
+        return structured
+    content = getattr(result, "content", None) or []
+    for part in content:
+        text = getattr(part, "text", None)
+        if text:
+            try:
+                return json.loads(text)
+            except ValueError:
+                return text
+    return {}

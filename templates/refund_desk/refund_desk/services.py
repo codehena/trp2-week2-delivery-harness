@@ -170,6 +170,14 @@ class Ticket:
 
 def normalize_ticket(raw: Any, ticket_id: str) -> Ticket:
     data = unwrap(raw, "ticket")
+    if isinstance(raw, dict) and isinstance(data, dict) and data is not raw:
+        # Sim Hours keeps routine messages in the top-level "text" and leaves ticket.text empty.
+        top_text = str(raw.get("text") or "").strip()
+        inner_text = str(pick(data, "body", "description", "message", "text", "content", default="") or "").strip()
+        if top_text and top_text not in inner_text:
+            data = {**data, "body": "\n\n".join(t for t in [inner_text, top_text] if t)}
+        if "ticket_id" in raw and "ticket_id" not in data and "id" not in data:
+            data = {**data, "ticket_id": raw["ticket_id"]}
     requester = pick(data, "customer", "requester", "from", default={}) or {}
     if isinstance(requester, str):
         requester = {"email": requester}
@@ -322,7 +330,7 @@ class Services:
     async def request_approval(self, channel: str, cents: int, summary: str, key: str) -> str:
         raw = await self.raw(
             "teamchat_request_approval",
-            {"channel": channel, "amount": cents, "summary": summary, "idempotency_key": key},
+            {"channel": channel.lstrip("#"), "amount": cents, "summary": summary, "idempotency_key": key},
         )
         if isinstance(raw, dict):
             return str(pick(raw, "approval_id", "id", "approvalId", default=raw))
@@ -338,4 +346,4 @@ class Services:
         return await self.raw("helpdesk_set_status", {"ticket_id": ticket_id, "status": status, "idempotency_key": key})
 
     async def post(self, channel: str, text: str, key: str):
-        return await self.raw("teamchat_post", {"channel": channel, "text": text, "idempotency_key": key})
+        return await self.raw("teamchat_post", {"channel": channel.lstrip("#"), "text": text, "idempotency_key": key})

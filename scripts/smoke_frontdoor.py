@@ -1,6 +1,7 @@
-"""Call a running front door the way Sim Hours does (Bearer + HMAC signature) and check each tool.
+"""Call a running front door the way Sim Hours does and check each tool.
 
 Usage:  uv run python scripts/smoke_frontdoor.py [BASE_URL]
+Set SMOKE_AUTH=webhooks to sign with Standard Webhooks headers instead of Bearer + X-SimHours-Signature.
 BASE_URL defaults to http://127.0.0.1:$PORT; pass the ngrok https address to test through the tunnel.
 The secret comes from SIMHOURS_REGISTRATION_SECRET (or .env). Uses throwaway ids prefixed "smoke-".
 """
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import time
 import uuid
@@ -18,7 +20,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from harness.config import load_settings
-from harness.frontdoor.auth import signature_header
+from harness.frontdoor.auth import signature_header, webhook_headers
 
 
 def data(result):
@@ -37,6 +39,9 @@ async def main() -> int:
 
     async def sign(request: httpx2.Request) -> None:
         body = request.content if request.method != "GET" else b""
+        if os.environ.get("SMOKE_AUTH") == "webhooks":
+            request.headers.update(webhook_headers(secret, body, f"msg_{uuid.uuid4().hex}"))
+            return
         request.headers["Authorization"] = f"Bearer {secret}"
         request.headers["X-SimHours-Signature"] = signature_header(secret, body)
 

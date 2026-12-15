@@ -36,6 +36,14 @@ class Settings:
     models: list[str] = field(default_factory=list)
     records_dir: Path = REPO_ROOT
     templates_dir: Path = REPO_ROOT / "templates"
+    relay_url: str = ""
+    relay_key: str = ""
+    public_url: str = ""
+    relay_pollers: int = 3
+
+    @property
+    def transport(self) -> str:
+        return "relay" if self.relay_key else "https"
 
     @property
     def db_path(self) -> Path:
@@ -52,7 +60,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env") -> Settings:
     env = os.environ
     data_dir = Path(env.get("SIMHOURS_WORKDIR") or env.get("HARNESS_DATA_DIR") or "var").resolve()
     return Settings(
-        registration_secret=env.get("SIMHOURS_REGISTRATION_SECRET", ""),
+        registration_secret=env.get("SIMHOURS_REGISTRATION_SECRET") or env.get("SIMHOURS_SIGNING_SECRET") or "",
         port=int(env.get("PORT", "8080")),
         host=env.get("HARNESS_HOST", "0.0.0.0"),
         data_dir=data_dir,
@@ -64,4 +72,9 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env") -> Settings:
         models=_csv(env.get("HARNESS_MODELS")),
         records_dir=Path(env.get("HARNESS_RECORDS_DIR") or REPO_ROOT).resolve(),
         templates_dir=Path(env.get("HARNESS_TEMPLATES_DIR") or REPO_ROOT / "templates").resolve(),
+        relay_url=env.get("SIMHOURS_RELAY_URL")
+        or (env["SIMHOURS_BASE_URL"].rstrip("/") + "/api/mcp/relay" if env.get("SIMHOURS_BASE_URL") else ""),
+        relay_key=env.get("SIMHOURS_RELAY_KEY", ""),
+        public_url=env.get("HARNESS_PUBLIC_URL", "").rstrip("/"),
+        relay_pollers=max(1, min(4, int(env.get("HARNESS_RELAY_POLLERS", "3")))),
     )

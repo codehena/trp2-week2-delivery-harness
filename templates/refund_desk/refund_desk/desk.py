@@ -84,7 +84,14 @@ class RefundDesk:
         payload = delivery.get("payload") or {}
         virtual_now = delivery.get("virtual_now")
         token = DEADLINE.set(time.monotonic() + self.budget_s)
+        if kind == "webhook" or (isinstance(payload.get("data"), dict) and "type" in payload):
+            # A world webhook envelope {"type", "timestamp", "data"}: act on its type, keyed by its id.
+            kind = str(payload.get("type") or kind)
+            event_id = payload.get("event_id") or payload.get("webhook_id") or delivery.get("request_id")
+            payload = {**payload["data"], "event_id": event_id} if isinstance(payload.get("data"), dict) else payload
         try:
+            if kind == "refund.settled":
+                return {"status": "handled", "summary": "refund settlement noted"}
             if kind == "ticket.created":
                 return await self.on_ticket(payload, virtual_now)
             if kind == "approval.decided":

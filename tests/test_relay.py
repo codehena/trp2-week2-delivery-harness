@@ -1,0 +1,242 @@
+"""Relay transport, webhook routing and the contract details from the Sim Hours guide."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx2
+import pytest
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+
+from harness.frontdoor.app import FrontDoor
+from harness.frontdoor.auth import webhook_headers
+from harness.frontdoor.relay import RelayLoop, read_call
+from harness.orders.pipeline import next_version, world_reachable
+from harness.traffic.router import LiveTarget
+
+from .conftest import _noop_pipeline, free_port, make_settings, mcp_client, payload
+
+RELAY_KEY = "swrelay.v1.test-key"
+
+
+class FakeRelay:
+    """Sim Hours' relay side: an inbox of items, acks and replies, behind a bearer key."""
+
+    def __init__(self) -> None:
+        self.inbox: list[dict[str, Any]] = []
+        self.acked: list[str] = []
+        self.replies: dict[str, dict[str, Any]] = {}
+        self.auth_seen: set[str] = set()
+        mcp = MCPServer(name="fake-relay")
+
+        @mcp.tool()
+        async def endpoint_inbox_next(wait_s: int = 20) -> dict:
+            deadline = time.time() + min(wait_s, 1)
+            while time.time() < deadline:
+                if self.inbox:
+                    return {"item": self.inbox.pop(0)}
+                await asyncio.sleep(0.02)
+            return {"item": None}
+
+        @mcp.tool()
+        async def endpoint_inbox_ack(message_id: str) -> dict:
+            self.acked.append(message_id)
+            return {"acked": True}
+
+        @mcp.tool()
+        async def endpoint_reply(message_id: str, output: dict | None = None, error: dict | None = None) -> dict:
+            if message_id in self.replies:
+                return {"status": "duplicate"}
+            self.replies[message_id] = {"output": output, "error": error}
+            return {"status": "accepted"}
+
+        app = mcp.streamable_http_app(
+            stateless_http=True,
+            json_response=True,
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        )
+        relay = self
+
+        async def asgi(scope, receive, send):
+            if scope["type"] == "http":
+                headers = dict(scope["headers"])
+                relay.auth_seen.add(headers.get(b"authorization", b"").decode())
+                if headers.get(b"authorization") != f"Bearer {RELAY_KEY}".encode():
+                    await send({"type": "http.response.start", "status": 401, "headers": []})
+                    await send({"type": "http.response.body", "body": b"no"})
+                    return
+            await app(scope, receive, send)
+
+        self.app = asgi
+
+    async def wait_reply(self, message_id: str, timeout: float = 10) -> dict[str, Any]:
+        deadline = time.time() + timeout
+        while message_id not in self.replies:
+            if time.time() > deadline:
+                raise AssertionError(f"no reply for {message_id}")
+            await asyncio.sleep(0.02)
+        return self.replies[message_id]
+
+
+@pytest.fixture
+def relay_server():
+    relay = FakeRelay()
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(relay.app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started:
+        assert time.time() < deadline
+        time.sleep(0.05)
+    yield relay, f"http://127.0.0.1:{port}/mcp"
+    server.should_exit = True
+    thread.join(timeout=10)
+
+
+WORLD = {"mcp_url": "https://world.invalid/api/mcp/runs/r1", "factory_token": "f", "app_token": "a",
+         "webhook_secret": "whsec_" + "c2VjcmV0LWtleS1mb3Itd2ViaG9va3MtMTIzNA=="}
+
+
+async def test_relay_answers_health_calls_and_webhooks(tmp_path: Path, relay_server):
+    relay, url = relay_server
+    door = FrontDoor(make_settings(tmp_path, relay_url=url, relay_key=RELAY_KEY, relay_pollers=2),
+                     pipeline=_noop_pipeline)
+
+    seen: list[dict] = []
+
+    async def app(delivery: dict) -> dict:
+        seen.append(delivery)
+        return {"status": "handled", "summary": f"{delivery['kind']} ok"}
+
+    loop = RelayLoop(door, door.settings)
+    loop.start()
+    try:
+        relay.inbox += [
+            {"message_id": "m1", "kind": "health", "sent_wall_ms": 1},
+            {"message_id": "m2", "kind": "call", "tool": "describe", "arguments": {}},
+            {"message_id": "m3", "kind": "call", "call": {"name": "submit_order", "arguments": {
+                "order_id": "o1", "run_id": "r1", "kind": "new_product", "client_name": "Halden Trail",
+                "request_text": "refund desk", "world": WORLD, "virtual_now": "2026-12-14T09:00:00Z"}}},
+            {"message_id": "m4", "kind": "call", "payload": {"method": "tools/call", "params": {
+                "name": "order_status", "arguments": {"order_id": "nope"}}}},
+        ]
+        health = await relay.wait_reply("m1")
+        assert health["output"]["contract_version"] == "1"
+        assert (await relay.wait_reply("m2"))["output"]["name"] == "trp2-delivery-harness"
+        accepted = (await relay.wait_reply("m3"))["output"]
+        assert accepted["accepted"] is True
+        missing = await relay.wait_reply("m4")
+        assert missing["error"]["code"] == "tool_error" and missing["output"] is None
+
+        pid = accepted["product_id"]
+        door.registry.set_live(pid, LiveTarget("1.0.0", app))
+        envelope = {"type": "approval.decided", "timestamp": "2026-12-14T10:00:00Z",
+                    "data": {"approval_id": "ap1", "decision": "approved", "by": "rosa"}}
+        relay.inbox += [
+            {"message_id": "m5", "kind": "webhook", "run_id": "r1", "webhook_id": "wh1", "body": envelope},
+            {"message_id": "m6", "kind": "webhook", "run_id": "r1", "webhook_id": "wh1", "body": envelope},
+        ]
+        first = (await relay.wait_reply("m5"))["output"]
+        second = (await relay.wait_reply("m6"))["output"]
+        assert first["status"] == "handled" and second == first
+        assert len(seen) == 1 and seen[0]["kind"] == "approval.decided"
+        assert seen[0]["payload"]["data"]["approval_id"] == "ap1"
+        assert relay.acked[:4] == ["m1", "m2", "m3", "m4"]
+        assert relay.auth_seen == {f"Bearer {RELAY_KEY}"}
+        log_text = (tmp_path / "logs" / "relay.jsonl").read_text()
+        assert '"factory_token": "<redacted>"' in log_text
+    finally:
+        await loop.stop()
+        door.store.close()
+
+
+def test_read_call_shapes():
+    assert read_call({"tool": "describe"}) == ("describe", {})
+    assert read_call({"name": "deliver", "arguments": {"a": 1}}) == ("deliver", {"a": 1})
+    assert read_call({"request": json.dumps({"method": "tools/call", "params": {"name": "describe"}})}) == (
+        "describe", {})
+    assert read_call({"kind": "call"}) == (None, {})
+
+
+def test_versions_and_world_guard():
+    assert next_version("1.0.0") == "1.1.0" and next_version("1.1.0") == "1.2.0" and next_version("v1") == "1.1.0"
+    assert world_reachable("https://simhours.example/api/mcp/runs/r1")
+    assert world_reachable("http://127.0.0.1:5000/mcp")
+    assert not world_reachable("synthetic://contract-check") and not world_reachable("")
+
+
+async def test_order_status_release_is_a_version_string(running):
+    async with mcp_client(running.url) as client:
+        await client.call_tool("submit_order", {"order_id": "o9", "run_id": "r9", "kind": "new_product",
+                                                "client_name": "X", "request_text": "y", "world": WORLD})
+        running.door.store.update_order("o9", state="live", stage="live", note="1.0.0 live",
+                                        release={"product_id": "p", "version": "1.0.0", "commit_sha": "abc1234"})
+        status = payload(await client.call_tool("order_status", {"order_id": "o9"}))
+    assert status["release"] == "1.0.0" and status["state"] == "live"
+
+
+async def test_repeated_webhook_id_gets_the_first_answer(running):
+    async with mcp_client(running.url, scheme="webhooks") as client:
+        await client.call_tool("describe", {})
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "submit_order", "arguments": {"order_id": "dup-1", "run_id": "r", "kind": "new_product",
+                                              "client_name": "C", "request_text": "t", "world": WORLD}}}).encode()
+    headers = {"content-type": "application/json", "accept": "application/json, text/event-stream",
+               **webhook_headers("test-registration-secret", body, "msg_dup")}
+    async with httpx2.AsyncClient() as http:
+        first = await http.post(f"{running.url}/mcp", content=body, headers=headers)
+        again = await http.post(f"{running.url}/mcp", content=body, headers=headers)
+    assert first.status_code == 200 and again.status_code == 200
+    assert again.content == first.content
+    log_lines = (Path(running.door.settings.log_dir) / "frontdoor.jsonl").read_text().splitlines()
+    assert sum('"dup-1"' in line and '"submit_order"' in line for line in log_lines) == 1
+
+
+async def test_hooks_route_checks_the_runs_webhook_secret(running):
+    async with mcp_client(running.url) as client:
+        accepted = payload(await client.call_tool("submit_order", {
+            "order_id": "o-h", "run_id": "r-h", "kind": "new_product", "client_name": "H", "request_text": "t",
+            "world": WORLD}))
+    pid = accepted["product_id"]
+    seen: list[dict] = []
+
+    async def app(delivery: dict) -> dict:
+        seen.append(delivery)
+        return {"status": "handled", "summary": "ok"}
+
+    running.door.registry.set_live(pid, LiveTarget("1.0.0", app))
+    body = json.dumps({"type": "approval.decided", "timestamp": "2026-12-14T10:00:00Z",
+                       "data": {"approval_id": "ap1", "decision": "approved"}}).encode()
+    async with httpx2.AsyncClient() as http:
+        wrong = await http.post(f"{running.url}/hooks/{pid}", content=body,
+                                headers=webhook_headers("whsec_d3Jvbmc=", body, "wh-x"))
+        good = await http.post(f"{running.url}/hooks/{pid}", content=body,
+                               headers=webhook_headers(WORLD["webhook_secret"], body, "wh-1"))
+        again = await http.post(f"{running.url}/hooks/{pid}", content=body,
+                                headers=webhook_headers(WORLD["webhook_secret"], body, "wh-1"))
+    assert wrong.status_code == 401
+    assert good.status_code == 200 and good.json()["status"] == "handled"
+    assert again.json() == good.json() and len(seen) == 1
+
+
+async def test_answers_carry_no_nulls(running):
+    """Sim Hours' output schemas type optional fields as strings: an empty one must be left out."""
+    async with mcp_client(running.url) as client:
+        await client.call_tool("submit_order", {"order_id": "o-n", "run_id": "r-n", "kind": "new_product",
+                                                "client_name": "N", "request_text": "t", "world": WORLD})
+        status = payload(await client.call_tool("order_status", {"order_id": "o-n"}))
+        delivered = payload(await client.call_tool("deliver", {"product_id": "none", "request_id": "q-n",
+                                                               "kind": "ticket.created", "payload": {}}))
+    assert None not in status.values() and "release" not in status
+    assert None not in delivered.values() and "served_by_version" not in delivered
+    relayed = await running.door.call_tool("deliver", {"product_id": "none", "request_id": "q-n2",
+                                                       "kind": "ticket.created", "payload": {}})
+    assert None not in relayed.values() and relayed["status"] == "rejected"

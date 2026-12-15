@@ -45,6 +45,14 @@ class OrderPipeline:
         return self.settings.data_dir / "products" / product_id
 
     async def __call__(self, order: dict[str, Any]) -> None:
+        mcp_url = str((order.get("world") or {}).get("mcp_url") or "")
+        if not world_reachable(mcp_url):
+            # Sim Hours' "Check contract" sends a synthetic world URL: accept the order, call nothing.
+            self.store.update_order(
+                order["order_id"], state="failed", stage="skipped",
+                note=f"world mcp_url {mcp_url!r} is not a real world (contract check?); nothing built",
+            )
+            return
         if order["kind"] == "change":
             await self.change(order)
         else:
@@ -109,17 +117,24 @@ class OrderPipeline:
         return sha, release_dir
 
     def _record_release(self, order: dict[str, Any], version: str, sha: str, app: AppProcess) -> dict[str, Any]:
-        release = {
-            "product_id": order["product_id"],
+        pid = order["product_id"]
+        release: dict[str, Any] = {
+            "product_id": pid,
             "version": version,
-            "repo_url": (self.product_root(order["product_id"]) / "repo").as_uri(),
             "commit_sha": sha,
-            "notes": f"{version} built by trp2-harness in run {order.get('run_id')}; port {app.port}",
+            "notes": f"{version} built by trp2-harness in run {order.get('run_id')}",
         }
+        if self.settings.repo_url.startswith("https://"):
+            release["repo_url"] = self.settings.repo_url
+        if self.settings.transport == "https" and self.settings.public_url.startswith("https://"):
+            # Over relay, webhooks arrive as relay items instead, and webhook_url/endpoints are omitted.
+            release["webhook_url"] = f"{self.settings.public_url}/hooks/{pid}"
+            release["endpoints"] = {"health": f"{self.settings.public_url}/healthz"}
         releases = self.settings.records_dir / "ledger" / "releases.jsonl"
         releases.parent.mkdir(parents=True, exist_ok=True)
         with releases.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({**release, "order_id": order["order_id"], "run_id": order.get("run_id"),
+            fh.write(json.dumps({**release, "local_repo": (self.product_root(pid) / "repo").as_uri(), "port": app.port,
+                                 "order_id": order["order_id"], "run_id": order.get("run_id"),
                                  "virtual_now": order.get("virtual_now"), "kind": order["kind"]}) + "\n")
         return release
 
@@ -153,8 +168,8 @@ class OrderPipeline:
 
         self._status(oid, "building", "implement", "building v1 from the mold")
         repo = ProductRepo(root)
-        version = "v1"
-        sha, release_dir = await self._build_release(order, repo, mold, version, "Build refund desk v1 from mold v1")
+        version = "1.0.0"
+        sha, release_dir = await self._build_release(order, repo, mold, version, f"Build refund desk {version} from mold v1")
 
         self._status(oid, "deploying", "deploy", f"starting {version}")
         with self.ledger.stage("deploy", pid, oid, run_id) as stage:
@@ -194,7 +209,7 @@ class OrderPipeline:
             stage.detail.update({"read_as": change, "effective_from": order.get("virtual_now")})
 
         self._status(oid, "building", "implement", "building the change")
-        version = f"v{int(blue.version.lstrip('v')) + 1}"
+        version = next_version(blue.version)
         sha, release_dir = await self._build_release(
             order, repo, mold, version, f"Apply change order {oid}: policy-v{version_number}"
         )
@@ -237,6 +252,21 @@ class OrderPipeline:
                 continue
             self.registry.set_live(pid, self.supervisor.target(app))
             self.live[pid] = app
+
+
+def world_reachable(mcp_url: str) -> bool:
+    """A real world is https (Sim Hours) or a loopback http world (the local rehearsal)."""
+    if mcp_url.startswith("https://"):
+        return True
+    return mcp_url.startswith(("http://127.0.0.1", "http://localhost"))
+
+
+def next_version(version: str) -> str:
+    """1.0.0 -> 1.1.0 (a change order is a minor release); legacy vN -> 1.N.0."""
+    if version.startswith("v") and version[1:].isdigit():
+        return f"1.{int(version[1:])}.0"
+    major, minor, *_ = (version.split(".") + ["0", "0"])[:3]
+    return f"{int(major)}.{int(minor) + 1}.0"
 
 
 def _product_readme(mold: dict[str, Any], version: str) -> str:

@@ -246,7 +246,7 @@ async def main() -> int:
             started = time.time()
             result = await door.call("deliver", {"product_id": pid, "request_id": rid, "kind": kind,
                                                  "virtual_now": now, "payload": payload})
-            print(f"  {rid:10s} {kind:18s} {result['status']:9s} {result['served_by_version']}  "
+            print(f"  {rid:10s} {kind:18s} {result['status']:9s} {result.get('served_by_version')}  "
                   f"{(time.time() - started):5.1f}s  {result['summary'][:90]}")
             return result
 
