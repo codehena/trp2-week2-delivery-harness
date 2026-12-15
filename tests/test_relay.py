@@ -258,3 +258,49 @@ def test_people_read_from_view_personas():
 
     view = {"personas": [{"id": "sam", "display_name": "Sam · Shop owner", "role": "shop-owner"}]}
     assert list(_people_from_view(view)) == ["sam"]
+
+
+async def test_a_new_run_reusing_an_order_id_is_a_new_order(running):
+    """factory-contract-check sends order_id check-order-1 in every run."""
+    base = {"order_id": "check-order-1", "kind": "new_product", "client_name": "Contract check shop",
+            "request_text": "t", "world": WORLD}
+    async with mcp_client(running.url) as client:
+        first = payload(await client.call_tool("submit_order", {**base, "run_id": "run-A"}))
+        repeat = payload(await client.call_tool("submit_order", {**base, "run_id": "run-A"}))
+        second = payload(await client.call_tool("submit_order", {**base, "run_id": "run-B"}))
+        status = payload(await client.call_tool("order_status", {"order_id": "check-order-1"}))
+    assert repeat == first
+    assert second["accepted"] is True and second["product_id"] != first["product_id"]
+    order = running.door.store.get_order("check-order-1")
+    assert order["run_id"] == "run-B" and order["product_id"] == second["product_id"]
+    assert status["state"] == "queued"
+    assert running.door.store.get_order("check-order-1@run-A")["run_id"] == "run-A"
+
+
+async def test_a_request_id_reused_by_another_run_is_served_again(running):
+    calls: list[str] = []
+
+    async def app(delivery: dict) -> dict:
+        calls.append(delivery["product_id"])
+        return {"status": "handled", "summary": f"served {delivery['product_id']}"}
+
+    running.door.registry.set_live("prod-A", LiveTarget("1.0.0", app))
+    running.door.registry.set_live("prod-B", LiveTarget("1.0.0", app))
+    async with mcp_client(running.url) as client:
+        a = payload(await client.call_tool("deliver", {"product_id": "prod-A", "request_id": "CK-1",
+                                                       "kind": "ticket.created", "payload": {}}))
+        a_again = payload(await client.call_tool("deliver", {"product_id": "prod-A", "request_id": "CK-1",
+                                                             "kind": "ticket.created", "payload": {}}))
+        b = payload(await client.call_tool("deliver", {"product_id": "prod-B", "request_id": "CK-1",
+                                                       "kind": "ticket.created", "payload": {}}))
+    assert a_again == a and a["summary"] == "served prod-A"
+    assert b["summary"] == "served prod-B"
+    assert calls == ["prod-A", "prod-B"]
+
+
+def test_restore_skips_runs_whose_world_expired():
+    from harness.orders.pipeline import run_expired
+
+    assert run_expired({"world": {"expires_at": "2026-01-05T08:00:00+00:00"}})
+    assert not run_expired({"world": {"expires_at": "2999-01-01T00:00:00Z"}})
+    assert not run_expired({"world": {}})

@@ -64,6 +64,10 @@ def _dumps(value: Any) -> str | None:
     return None if value is None else json.dumps(value, sort_keys=True, default=str)
 
 
+def _same_run(stored: str | None, incoming: str | None) -> bool:
+    return not stored or not incoming or stored == incoming
+
+
 def _loads(value: str | None) -> Any:
     return None if value is None else json.loads(value)
 
@@ -91,11 +95,17 @@ class Store:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 row = self._conn.execute(
-                    "SELECT accepted_json FROM orders WHERE order_id = ?", (order["order_id"],)
+                    "SELECT accepted_json, run_id FROM orders WHERE order_id = ?", (order["order_id"],)
                 ).fetchone()
-                if row is not None:
+                if row is not None and _same_run(row["run_id"], order.get("run_id")):
                     self._conn.execute("COMMIT")
                     return False, _loads(row["accepted_json"])
+                if row is not None:
+                    # Scenarios reuse order ids across runs: a new run's order is a new order.
+                    self._conn.execute(
+                        "UPDATE orders SET order_id = order_id || '@' || COALESCE(run_id, 'earlier') WHERE order_id = ?",
+                        (order["order_id"],),
+                    )
                 self._conn.execute(
                     """INSERT INTO orders (order_id, run_id, kind, product_id, client_name, request_text,
                        world_json, model_gateway_json, virtual_now, state, stage, note, release_json,
@@ -228,8 +238,16 @@ class Store:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 row = self._conn.execute(
-                    "SELECT response_json FROM deliveries WHERE request_id = ?", (request_id,)
+                    "SELECT response_json, product_id FROM deliveries WHERE request_id = ?", (request_id,)
                 ).fetchone()
+                if row is not None and row["product_id"] != record.get("product_id"):
+                    # The same request id from an earlier run (another product): set the old one aside.
+                    self._conn.execute(
+                        "UPDATE deliveries SET request_id = request_id || '@' || COALESCE(product_id, 'earlier') "
+                        "WHERE request_id = ?",
+                        (request_id,),
+                    )
+                    row = None
                 if row is not None:
                     self._conn.execute(
                         "UPDATE deliveries SET repeat_count = repeat_count + 1 WHERE request_id = ?", (request_id,)

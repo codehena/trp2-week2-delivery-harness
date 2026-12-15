@@ -192,7 +192,7 @@ class FrontDoor:
                 "model_gateway": model_gateway,
             }
             existing = store.get_order(order_id)
-            if existing is not None:
+            if existing is not None and (not existing["run_id"] or not run_id or existing["run_id"] == run_id):
                 result = SubmitOrderResult(**existing["accepted"])
                 calls.write("submit_order", arguments, {"repeat": True, **result.model_dump()}, started)
                 return result
@@ -202,7 +202,8 @@ class FrontDoor:
                     raise ToolError("a change order needs product_id")
                 target_product = product_id
             else:
-                target_product = product_id or new_product_id(client_name or "client", order_id)
+                # Scenarios reuse order ids across runs, so the run is part of the product's identity.
+                target_product = product_id or new_product_id(client_name or "client", f"{run_id or ''}:{order_id}")
             accepted = SubmitOrderResult(
                 accepted=True,
                 product_id=target_product,

@@ -57,7 +57,8 @@ class DeliveryRouter:
     async def deliver(self, delivery: dict[str, Any]) -> dict[str, Any]:
         request_id = delivery["request_id"]
 
-        waiting = self._in_flight.get(request_id)
+        flight = f"{delivery.get('product_id')}\x00{request_id}"
+        waiting = self._in_flight.get(flight)
         if waiting is not None:
             return await asyncio.shield(waiting)
 
@@ -70,7 +71,7 @@ class DeliveryRouter:
             log.warning("request %s was claimed but never answered; answering now", request_id)
 
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self._in_flight[request_id] = future
+        self._in_flight[flight] = future
         try:
             response = await self._serve(delivery)
             self.store.finish_delivery(request_id, response)
@@ -84,7 +85,7 @@ class DeliveryRouter:
                 future.exception()  # mark retrieved so asyncio does not warn
             raise
         finally:
-            self._in_flight.pop(request_id, None)
+            self._in_flight.pop(flight, None)
 
     async def _serve(self, delivery: dict[str, Any]) -> dict[str, Any]:
         request_id = delivery["request_id"]

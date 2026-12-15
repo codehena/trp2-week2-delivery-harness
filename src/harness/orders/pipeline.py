@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -268,7 +269,7 @@ class OrderPipeline:
         """After a harness restart, start each product's live version again from its release folder."""
         for pid, version, order in self.store.live_products():
             release_dir = self.product_root(pid) / "releases" / version
-            if not release_dir.exists() or order is None:
+            if not release_dir.exists() or order is None or run_expired(order):
                 continue
             try:
                 app = await self.supervisor.start(pid, version, release_dir, self._app_env(pid, order), APP_MODULE)
@@ -277,6 +278,17 @@ class OrderPipeline:
                 continue
             self.registry.set_live(pid, self.supervisor.target(app))
             self.live[pid] = app
+
+
+def run_expired(order: dict[str, Any]) -> bool:
+    """True once the order's world tokens have expired: that run is over, so its app stays stopped."""
+    expires = str((order.get("world") or {}).get("expires_at") or "")
+    if not expires:
+        return False
+    try:
+        return datetime.fromisoformat(expires.replace("Z", "+00:00")) < datetime.now(timezone.utc)
+    except ValueError:
+        return False
 
 
 def world_reachable(mcp_url: str) -> bool:
