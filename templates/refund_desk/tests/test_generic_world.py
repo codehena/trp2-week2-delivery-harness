@@ -1,0 +1,117 @@
+"""The desk against a world that is not Halden: the factory-contract-check world's published schemas
+(payments_get / payments_refund(amount, reason) / payments_issue_credit, helpdesk statuses
+open|pending|solved|closed, teamchat_request_approval(subject, reason), no helpdesk_note)."""
+
+import json
+from pathlib import Path
+
+from refund_desk.desk import RefundDesk
+from refund_desk.extract import Extractor
+from refund_desk.policy import HALDEN_V1, PolicyBook
+from refund_desk.services import Services, map_arguments
+from refund_desk.store import AppStore
+
+TOOLS = json.loads((Path(__file__).parent / "fixtures" / "contract_check_tools.json").read_text(encoding="utf-8"))
+SCHEMAS = {t["name"]: t.get("inputSchema") or {} for t in TOOLS}
+NOW = "2026-01-05T09:01:00Z"
+
+
+class SchemaWorld:
+    """Checks every call against the published schema (required fields, enums, integer amounts),
+    the way Sim Hours answers invalid_args, and keeps state for a few orders and tickets."""
+
+    def __init__(self) -> None:
+        self.schemas = SCHEMAS
+        self.calls: list[tuple[str, dict]] = []
+        self.orders = {"CKO-1": {"order_id": "CKO-1", "customer_id": "c1", "paid": 4500, "refunded": 0,
+                                 "credited": 0, "remaining": 4500}}
+        self.tickets = {"CK-1": {"ticket_id": "CK-1", "ticket": {"ticket_id": "CK-1", "customer_id": "c1",
+                                                                 "order_id": "CKO-1", "text": "", "status": "open",
+                                                                 "created_at": NOW},
+                                 "text": "Hi, the kettle arrived broken. Please refund it.", "replies": [],
+                                 "merged_into": None}}
+        self.refunds: list[dict] = []
+        self.statuses: dict[str, str] = {}
+
+    async def call(self, tool: str, args: dict) -> object:
+        schema = self.schemas[tool]
+        props = schema.get("properties") or {}
+        missing = [r for r in schema.get("required") or [] if r not in args]
+        extra = [k for k in args if k not in props]
+        bad_enum = [k for k, v in args.items() if isinstance((props.get(k) or {}).get("enum"), list)
+                    and v not in props[k]["enum"]]
+        bad_int = [k for k, v in args.items() if (props.get(k) or {}).get("type") == "integer"
+                   and not isinstance(v, int)]
+        if missing or extra or bad_enum or bad_int:
+            raise RuntimeError(f"{tool} error: invalid_args: {missing=} {extra=} {bad_enum=} {bad_int=}")
+        self.calls.append((tool, args))
+        if tool == "helpdesk_get_ticket":
+            return self.tickets[args["ticket_id"]]
+        if tool == "payments_get":
+            return self.orders[args["order_id"]]
+        if tool == "payments_refund":
+            order = self.orders[args["order_id"]]
+            if args["amount"] > order["remaining"]:
+                raise RuntimeError("payments_refund error: exceeds_remaining")
+            order["refunded"] += args["amount"]
+            order["remaining"] -= args["amount"]
+            self.refunds.append(args)
+            return {"refund_id": "rf1", "status": "pending"}
+        if tool == "helpdesk_set_status":
+            self.statuses[args["ticket_id"]] = args["status"]
+        return {"ok": True}
+
+
+def make_desk(tmp_path):
+    world = SchemaWorld()
+    services = Services(world.call, world.schemas, base_delay_s=0.01, max_delay_s=0.02)
+    store = AppStore(tmp_path / "app.sqlite3")
+    extractor = Extractor(base_url=None, api_key=None, model=None, cache=store)
+    return RefundDesk(services, PolicyBook((HALDEN_V1,)), store, extractor, version="1.0.0", budget_s=5), world
+
+
+def test_capabilities_resolve_to_this_worlds_tools():
+    services = Services(lambda *_: None, SCHEMAS)
+    assert services.tool_for("get_order") == "payments_get"
+    assert services.tool_for("credit") == "payments_issue_credit"
+    assert services.tool_for("refund") == "payments_refund"
+    assert services.tool_for("note") is None and services.tool_for("label") is None
+    assert services.tool_for("customer_returns") is None
+    assert services.minor_units is True
+
+
+def test_arguments_fit_this_worlds_schemas():
+    approval = map_arguments(SCHEMAS["teamchat_request_approval"], {
+        "channel": "approvals", "amount": 30000, "summary": "Refund $300 on CKO-1", "reason": "Refund $300 on CKO-1",
+        "subject": "CKO-1", "idempotency_key": "k"})
+    assert approval == {"channel": "approvals", "subject": "CKO-1", "amount": 30000,
+                        "reason": "Refund $300 on CKO-1", "idempotency_key": "k"}
+    status = map_arguments(SCHEMAS["helpdesk_set_status"], {"ticket_id": "T", "status": "waiting_on_customer",
+                                                           "idempotency_key": "k"})
+    assert status["status"] == "pending"
+    assert map_arguments(SCHEMAS["helpdesk_set_status"], {"status": "solved"})["status"] == "solved"
+
+
+async def test_ticket_with_order_in_payload_is_refunded_in_minor_units(tmp_path):
+    desk, world = make_desk(tmp_path)
+    delivery = {"request_id": "CK-1", "kind": "ticket.created", "virtual_now": NOW,
+                "payload": {"ticket_id": "CK-1", "order_id": "CKO-1"}}
+    result = await desk.handle(delivery)
+    assert result["status"] == "handled", result
+    assert len(world.refunds) == 1
+    refund = world.refunds[0]
+    assert isinstance(refund["amount"], int) and 0 < refund["amount"] <= 4500 and refund["reason"]
+    assert world.statuses.get("CK-1") in {"solved", "closed", "pending"}
+    assert any(tool == "helpdesk_reply" for tool, _ in world.calls)
+    again = await desk.handle({**delivery, "request_id": "CK-1-again"})
+    assert again["status"] == "handled" and len(world.refunds) == 1
+
+
+async def test_a_refusal_that_cannot_be_retried_stops(tmp_path):
+    desk, world = make_desk(tmp_path)
+    world.orders["CKO-1"]["remaining"] = 0  # every refund is refused: exceeds_remaining
+    world.orders["CKO-1"]["paid"] = 4500
+    result = await desk.handle({"request_id": "CK-1", "kind": "ticket.created", "virtual_now": NOW,
+                                "payload": {"ticket_id": "CK-1", "order_id": "CKO-1"}})
+    assert result["status"] in {"rejected", "handled"}
+    assert desk.store.tickets_in_state("retrying") == []

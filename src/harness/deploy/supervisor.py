@@ -83,7 +83,7 @@ class Supervisor:
                 self.running[key] = app
                 log.info("%s %s healthy on port %d", product_id, version, port)
                 return app
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.1)
         process.kill()
         raise RuntimeError(f"{product_id} {version} did not become healthy; see {log_path}")
 

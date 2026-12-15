@@ -107,6 +107,10 @@ class OrderPipeline:
             stage.commit = sha
             stage.detail["version"] = version
         release_dir = await repo.export(version, sha)
+        return sha, release_dir
+
+    async def _gate(self, order: dict[str, Any], version: str, sha: str, release_dir: Path) -> None:
+        pid, oid, run_id = order["product_id"], order["order_id"], order.get("run_id")
         with self.ledger.stage("evaluate", pid, oid, run_id, harness="pytest") as stage:
             stage.commit = sha
             passed, summary = await self._evaluate(release_dir)
@@ -114,7 +118,27 @@ class OrderPipeline:
             stage.outcome = "pass" if passed else "fail"
         if not passed:
             raise RuntimeError(f"gate refused {version}: {summary}")
-        return sha, release_dir
+
+    async def _start_gated(
+        self, order: dict[str, Any], version: str, sha: str, release_dir: Path
+    ) -> AppProcess:
+        """Start the new version while its tests run; it takes traffic only if the gate passes.
+        (A change order can arrive seconds before the shift ends, so the two waits overlap.)"""
+        pid = order["product_id"]
+        start = asyncio.create_task(
+            self.supervisor.start(pid, version, release_dir, self._app_env(pid, order), APP_MODULE)
+        )
+        try:
+            await self._gate(order, version, sha, release_dir)
+        except BaseException:
+            start.cancel()
+            try:
+                app = await start
+                await self.supervisor.retire(app)
+            except BaseException:  # noqa: BLE001 - it never started or is already gone
+                pass
+            raise
+        return await start
 
     def _record_release(self, order: dict[str, Any], version: str, sha: str, app: AppProcess) -> dict[str, Any]:
         pid = order["product_id"]
@@ -171,9 +195,10 @@ class OrderPipeline:
         version = "1.0.0"
         sha, release_dir = await self._build_release(order, repo, mold, version, f"Build refund desk {version} from mold v1")
 
-        self._status(oid, "deploying", "deploy", f"starting {version}")
+        self._status(oid, "testing", "evaluate", f"testing and starting {version}")
+        app = await self._start_gated(order, version, sha, release_dir)
+        self._status(oid, "deploying", "deploy", f"switching to {version}")
         with self.ledger.stage("deploy", pid, oid, run_id) as stage:
-            app = await self.supervisor.start(pid, version, release_dir, self._app_env(pid, order), APP_MODULE)
             self.registry.set_live(pid, self.supervisor.target(app))
             self.live[pid] = app
             self.store.set_live_version(pid, version)
@@ -214,10 +239,10 @@ class OrderPipeline:
             order, repo, mold, version, f"Apply change order {oid}: policy-v{version_number}"
         )
 
-        self._status(oid, "deploying", "switch", f"starting {version} beside {blue.version}")
+        self._status(oid, "testing", "evaluate", f"testing and starting {version} beside {blue.version}")
+        green = await self._start_gated(order, version, sha, release_dir)
+        self._status(oid, "deploying", "switch", f"switching to {version}")
         with self.ledger.stage("deploy", pid, oid, run_id) as stage:
-            env = self._app_env(pid, order)
-            green = await self.supervisor.start(pid, version, release_dir, env, APP_MODULE)
             previous = self.registry.set_live(pid, self.supervisor.target(green))
             self.live[pid] = green
             self.store.set_live_version(pid, version)

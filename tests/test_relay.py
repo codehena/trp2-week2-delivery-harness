@@ -240,3 +240,21 @@ async def test_answers_carry_no_nulls(running):
     relayed = await running.door.call_tool("deliver", {"product_id": "none", "request_id": "q-n2",
                                                        "kind": "ticket.created", "payload": {}})
     assert None not in relayed.values() and relayed["status"] == "rejected"
+
+
+def test_world_envelope_is_unwrapped():
+    from harness.world.client import WorldError, unwrap_envelope
+
+    assert unwrap_envelope("view", {"ok": True, "data": {"personas": []}, "error": None, "grade": None}) == {
+        "personas": []}
+    with pytest.raises(WorldError, match="persona_unknown"):
+        unwrap_envelope("ask_person", {"ok": False, "data": None, "error": {"code": "persona_unknown",
+                                                                             "message": "rosa"}})
+    assert unwrap_envelope("x", {"answer": "plain"}) == {"answer": "plain"}
+
+
+def test_people_read_from_view_personas():
+    from harness.discovery.refund_desk import _people_from_view
+
+    view = {"personas": [{"id": "sam", "display_name": "Sam · Shop owner", "role": "shop-owner"}]}
+    assert list(_people_from_view(view)) == ["sam"]

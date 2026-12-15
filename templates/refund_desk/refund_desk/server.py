@@ -38,6 +38,18 @@ from refund_desk.store import AppStore
 log = logging.getLogger("refund_desk.server")
 
 
+def unwrap_envelope(tool: str, payload: Any) -> Any:
+    """Sim Hours answers {"ok", "data", "error", "grade"}: return data, or raise with the error code."""
+    if isinstance(payload, dict) and "ok" in payload and ("data" in payload or "error" in payload):
+        if payload.get("ok") is False:
+            error = payload.get("error") or {}
+            if isinstance(error, dict):
+                raise RuntimeError(f"{tool} error: {error.get('code', 'error')}: {error.get('message', '')}")
+            raise RuntimeError(f"{tool} error: {error}")
+        return payload.get("data")
+    return payload
+
+
 class McpWorld:
     """Calls the world's tools over MCP with the app token. One HTTP client, a session per call."""
 
@@ -67,7 +79,7 @@ class McpWorld:
                 payload = text
         if result.is_error:
             raise RuntimeError(f"{tool} error: {payload}")
-        return payload
+        return unwrap_envelope(tool, payload)
 
 
 class UsageLog:

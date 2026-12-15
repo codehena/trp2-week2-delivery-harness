@@ -25,7 +25,7 @@ import logging
 import re
 import time
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 from refund_desk import replies
@@ -157,11 +157,25 @@ class RefundDesk:
             if not row or not row["decision_json"]:
                 await self._decide(ticket_id, payload, virtual_now, attempt_tag)
             return await self._execute(ticket_id)
-        except (RetryLater, ServiceError) as exc:
-            log.warning("ticket %s: %s; will retry in the background", ticket_id, exc)
-            summary = f"accepted; a service is unavailable ({_short(str(exc), 80)}), finishing in the background"
-            self.store.save_ticket(ticket_id, state="retrying", status="deferred", summary=summary)
-            return {"status": "deferred", "summary": summary}
+        except ServiceError as exc:
+            if not exc.transient:
+                return self._give_up(ticket_id, exc)
+            return self._retry_later(ticket_id, exc)
+        except RetryLater as exc:
+            return self._retry_later(ticket_id, exc)
+
+    def _retry_later(self, ticket_id: str, exc: Exception) -> dict[str, Any]:
+        log.warning("ticket %s: %s; will retry in the background", ticket_id, exc)
+        summary = f"accepted; a service is unavailable ({_short(str(exc), 80)}), finishing in the background"
+        self.store.save_ticket(ticket_id, state="retrying", status="deferred", summary=summary)
+        return {"status": "deferred", "summary": summary}
+
+    def _give_up(self, ticket_id: str, exc: ServiceError) -> dict[str, Any]:
+        """A refusal that retrying cannot fix: stop, say so, and leave the ticket for a person."""
+        log.warning("ticket %s: %s refused for good; leaving it for a person", ticket_id, exc.tool)
+        summary = f"not completed: {_short(str(exc), 160)}; left for a person"
+        self.store.save_ticket(ticket_id, state="needs_person", status="rejected", summary=summary)
+        return {"status": "rejected", "summary": summary}
 
     async def _decide(self, ticket_id: str, payload: dict[str, Any], virtual_now: str | None, tag: str) -> None:
         ticket = await self._read_ticket(ticket_id, payload)
@@ -202,10 +216,17 @@ class RefundDesk:
             )
             return
 
+        undated = [o.order_id for o in orders if o.delivered_on == date.min]
+        if undated:
+            # DEFAULT: the world gives no delivery date; measure windows from the ticket's opening.
+            orders = [replace(o, delivered_on=opened_at.date()) if o.delivered_on == date.min else o for o in orders]
+            context["delivery_date_default"] = undated
         reading = await self.extractor.read(f"{ticket.subject}\n\n{ticket.text}", orders)
         order = next((o for o in orders if o.order_id == reading.order_id), orders[0])
         email = order.customer_email or ticket.customer_email
-        recent = await self.services.customer_returns(email, ticket.customer_id, policy.repeat_returns_days)
+        recent = await self.services.customer_returns(
+            email, ticket.customer_id or order.customer_id, policy.repeat_returns_days
+        )
         decision = decide(order, reading.request, recent_returns=recent, opened_on=opened_at.date(), policy=policy)
         context.update(
             {
@@ -238,6 +259,14 @@ class RefundDesk:
         return f"{order.order_id}:{'|'.join(parts) or 'none'}"
 
     async def _read_ticket(self, ticket_id: str, payload: dict[str, Any]) -> Ticket:
+        ticket = await self._fetch_ticket(ticket_id, payload)
+        payload_order = payload.get("order_id") if isinstance(payload, dict) else None
+        if payload_order and not ticket.order_ref:
+            # The delivery names the order (ticket.created carries {"ticket_id", "order_id"}).
+            ticket = replace(ticket, order_ref=str(payload_order))
+        return ticket
+
+    async def _fetch_ticket(self, ticket_id: str, payload: dict[str, Any]) -> Ticket:
         try:
             return await self.services.get_ticket(ticket_id)
         except ServiceError as exc:
@@ -335,7 +364,8 @@ class RefundDesk:
                 f"[{rules}], policy {policy.version}. {decision.reason}"
             )
             approval_id = await self._step(key, t, s.request_approval, policy.approval_channel,
-                                           decision.approval_amount_cents, _short(summary, 480), key)
+                                           decision.approval_amount_cents, _short(summary, 480), key,
+                                           str(context.get("order_id") or t))
             note = f"Waiting for approval {approval_id} in {policy.approval_channel}: {summary}"
             await self._step(f"note:{t}:approval", t, s.note, t, note, f"note:{t}:approval")
             return self._finish(
@@ -456,6 +486,11 @@ class RefundDesk:
                         else:
                             await self._rejected(ticket_id)
                         finished += 1
-                    except (ServiceError, RetryLater) as exc:
+                    except ServiceError as exc:
+                        if not exc.transient:
+                            self._give_up(ticket_id, exc)
+                        else:
+                            log.info("ticket %s still waiting on a service: %s", ticket_id, exc)
+                    except RetryLater as exc:
                         log.info("ticket %s still waiting on a service: %s", ticket_id, exc)
         return finished

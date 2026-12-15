@@ -22,6 +22,18 @@ class WorldError(RuntimeError):
     pass
 
 
+def unwrap_envelope(tool: str, payload: Any) -> Any:
+    """Sim Hours answers {"ok", "data", "error", "grade"}: return data, or raise with the error code."""
+    if isinstance(payload, dict) and "ok" in payload and ("data" in payload or "error" in payload):
+        if payload.get("ok") is False:
+            error = payload.get("error") or {}
+            if isinstance(error, dict):
+                raise WorldError(f"{tool} error: {error.get('code', 'error')}: {error.get('message', '')}")
+            raise WorldError(f"{tool} error: {error}")
+        return payload.get("data")
+    return payload
+
+
 def _result_payload(result: Any) -> Any:
     structured = getattr(result, "structured_content", None)
     if structured is not None:
@@ -62,7 +74,7 @@ class WorldClient:
         payload = _result_payload(result)
         if getattr(result, "is_error", False):
             raise WorldError(f"{tool} failed: {payload}")
-        return payload
+        return unwrap_envelope(tool, payload)
 
     async def list_tools(self) -> list[dict[str, Any]]:
         headers = {"Authorization": f"Bearer {self.token}"}

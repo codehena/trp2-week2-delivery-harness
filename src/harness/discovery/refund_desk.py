@@ -127,7 +127,7 @@ def _people_from_view(view: Any) -> dict[str, str]:
         if isinstance(person, dict):
             pid = person.get("persona_id") or person.get("id") or person.get("handle")
             if pid:
-                people[str(pid)] = str(person.get("name") or pid) + (f", {person['role']}" if person.get("role") else "")
+                people[str(pid)] = str(person.get("name") or person.get("display_name") or pid) + (f", {person['role']}" if person.get("role") else "")
         elif isinstance(person, str):
             people[person] = person
     return people
@@ -146,6 +146,8 @@ async def discover(
     world: WorldClient, order: dict[str, Any], records_dir: Path, view: Any, stage: StageRun
 ) -> list[Exchange]:
     people = _people_from_view(view)
+    if isinstance(view, dict) and not people and isinstance(view.get("data"), dict):
+        people = _people_from_view(view["data"])
     available = set(people) or {"rosa", "tomas", "ivy", "sam"}
     log_path = records_dir / "conversations" / order["product_id"] / f"{order['order_id']}.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,9 +155,13 @@ async def discover(
     for i, (persona, question) in enumerate(QUESTIONS, start=1):
         if persona not in available:
             continue
-        raw = await world.call_fitted(
-            "ask_person", {"persona_id": persona, "question": question[:500], "order_id": order["order_id"]}
-        )
+        try:
+            raw = await world.call_fitted(
+                "ask_person", {"persona_id": persona, "question": question[:500], "order_id": order["order_id"]}
+            )
+        except Exception as exc:  # noqa: BLE001 - one unanswered question must not sink the order
+            stage.detail.setdefault("unanswered", []).append({"persona": persona, "error": str(exc)[:300]})
+            continue
         exchange = Exchange(persona, question, _answer_text(raw), time.time(), f"q{i:02d}")
         exchanges.append(exchange)
         with log_path.open("a", encoding="utf-8") as fh:

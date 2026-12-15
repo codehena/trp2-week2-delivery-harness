@@ -39,6 +39,7 @@ class OrderLine:
     final_sale: bool = False
     already_refunded_cents: int = 0
     kit_parts: tuple[KitPart, ...] = ()
+    whole_order: bool = False  # the world reports order totals only; this line stands for the order
 
     @property
     def remaining_cents(self) -> int:
@@ -54,6 +55,7 @@ class Order:
     gift: bool = False
     shipping_fee_cents: int = 0
     open_dispute: bool = False
+    customer_id: str | None = None
 
     def line(self, line_id: str) -> OrderLine | None:
         return next((line for line in self.lines if line.line_id == line_id), None)
