@@ -13,6 +13,8 @@ used and marked as a default.
 
 from __future__ import annotations
 
+import asyncio
+import os
 import json
 import re
 import time
@@ -351,8 +353,14 @@ async def read_change(text: str, endpoint: Endpoint | None, stage: StageRun) -> 
         stage.detail["change_reader"] = "patterns"
         return by_rules
     try:
-        data, usage = await chat_json(endpoint, model, CHANGE_SYSTEM, text)
+        # A change order can land seconds before the shift ends: the patterns answer at once, the model
+        # only gets a short time to add anything.
+        limit = float(os.environ.get("HARNESS_CHANGE_MODEL_TIMEOUT_S", "1.5"))
+        data, usage = await asyncio.wait_for(chat_json(endpoint, model, CHANGE_SYSTEM, text), timeout=limit)
         stage.add_usage(usage)
+    except TimeoutError:
+        stage.detail["change_reader"] = "patterns (model too slow for a change order)"
+        return by_rules
     except Exception as exc:  # noqa: BLE001
         stage.detail["change_reader"] = f"patterns (model failed: {str(exc)[:120]})"
         return by_rules

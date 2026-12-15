@@ -58,6 +58,7 @@ class McpWorld:
         self.timeout_s = timeout_s
         self.http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=timeout_s)
         self.schemas: dict[str, dict[str, Any]] = {}
+        self.call_log: CallLog | None = None
 
     async def load_schemas(self) -> None:
         async with Client(streamable_http_client(self.url, http_client=self.http)) as client:
@@ -77,9 +78,30 @@ class McpWorld:
                 payload = json.loads(text)
             except ValueError:
                 payload = text
+        if self.call_log is not None:
+            self.call_log.write(tool, args, payload, bool(result.is_error))
         if result.is_error:
             raise RuntimeError(f"{tool} error: {payload}")
         return unwrap_envelope(tool, payload)
+
+
+class CallLog:
+    """Every world call and its answer (secrets redacted, long answers cut), for checking real shapes."""
+
+    SECRET = ("token", "secret", "password", "authorization", "api_key")
+
+    def __init__(self, path: Path, version: str):
+        self.path = path
+        self.version = version
+
+    def write(self, tool: str, args: dict[str, Any], payload: Any, is_error: bool) -> None:
+        clean = {k: ("<redacted>" if any(s in k.lower() for s in self.SECRET) else v) for k, v in args.items()}
+        text = json.dumps(payload, default=str)
+        entry = {"at": time.time(), "version": self.version, "tool": tool, "args": clean, "is_error": is_error,
+                 "result": text if len(text) <= 3000 else text[:3000] + "...(cut)"}
+        with contextlib.suppress(OSError):
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
 
 
 class UsageLog:
@@ -100,6 +122,13 @@ def build(env: dict[str, str] | None = None) -> Starlette:
     data_dir.mkdir(parents=True, exist_ok=True)
     book = PolicyBook.load(Path(env.get("APP_POLICY_FILE") or "mold/policy.json").resolve())
     world = McpWorld(env["APP_WORLD_MCP_URL"], env["APP_WORLD_TOKEN"])
+    world.call_log = CallLog(data_dir / "world_calls.jsonl", version)
+    schemas_file = env.get("APP_WORLD_SCHEMAS_FILE")
+    if schemas_file and Path(schemas_file).exists():
+        # The harness saved the world's tool list when it probed: no list_tools round trip at startup.
+        with contextlib.suppress(ValueError, OSError):
+            tools = json.loads(Path(schemas_file).read_text(encoding="utf-8"))
+            world.schemas = {t["name"]: t.get("inputSchema") or {} for t in tools if isinstance(t, dict)}
     services = Services(world.call, world.schemas)
     store = AppStore(data_dir / "desk.sqlite3")
     extractor = Extractor(

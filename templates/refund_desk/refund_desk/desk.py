@@ -184,8 +184,13 @@ class RefundDesk:
             opened_at = self._original_opening(ticket_id, opened_at)
         policy = self.book.for_ticket(opened_at)
 
-        fingerprint = hashlib.sha256(f"{ticket.customer_email}\n{ticket.subject}\n{ticket.text}".encode()).hexdigest()
-        earlier = self.store.ticket_by_fingerprint(fingerprint, exclude=ticket_id)
+        fingerprint = hashlib.sha256(
+            f"{ticket.customer_email}\n{ticket.customer_id}\n{ticket.order_ref}\n{ticket.subject}\n{ticket.text}".encode()
+        ).hexdigest()
+        # Only a real message can be "the same request again": two tickets we could not read are not.
+        earlier = (
+            self.store.ticket_by_fingerprint(fingerprint, exclude=ticket_id) if len(ticket.text.strip()) >= 20 else None
+        )
         if earlier is not None and tag != "followup":
             # The same request sent again under a new id: same decision, same keys, no new side effects.
             context = json.loads(earlier["context_json"])

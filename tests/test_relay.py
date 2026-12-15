@@ -304,3 +304,18 @@ def test_restore_skips_runs_whose_world_expired():
     assert run_expired({"world": {"expires_at": "2026-01-05T08:00:00+00:00"}})
     assert not run_expired({"world": {"expires_at": "2999-01-01T00:00:00Z"}})
     assert not run_expired({"world": {}})
+
+
+def test_gate_is_reused_only_for_identical_code(tmp_path):
+    from harness.orders.pipeline import code_digest
+
+    for name in ("a", "b"):
+        (tmp_path / name / "refund_desk").mkdir(parents=True)
+        (tmp_path / name / "tests").mkdir()
+        (tmp_path / name / "refund_desk" / "x.py").write_text("x = 1\n")
+        (tmp_path / name / "tests" / "test_x.py").write_text("def test(): pass\n")
+        (tmp_path / name / "mold").mkdir()
+        (tmp_path / name / "mold" / "policy.json").write_text(name)
+    assert code_digest(tmp_path / "a") == code_digest(tmp_path / "b")  # policy data differs, code does not
+    (tmp_path / "b" / "refund_desk" / "x.py").write_text("x = 2\n")
+    assert code_digest(tmp_path / "a") != code_digest(tmp_path / "b")

@@ -207,6 +207,41 @@ def money_field(data: dict[str, Any], *names: str, minor_units: bool = False) ->
     return 0
 
 
+def deep_find(data: Any, pattern: str, depth: int = 3) -> Any:
+    """The first non-empty value whose key matches pattern, searching nested objects breadth-first.
+    Worlds nest the same facts differently ({"paid": 4500} vs {"amounts": {"paid_minor": 4500}})."""
+    regex = re.compile(pattern, re.I)
+    level = [data]
+    for _ in range(depth):
+        nxt = []
+        for item in level:
+            if not isinstance(item, dict):
+                continue
+            for key, value in item.items():
+                if regex.search(str(key)) and value not in (None, "", [], {}) and not isinstance(value, list):
+                    if not isinstance(value, dict) or pick(value, "amount", "value") is not None:
+                        return value
+                if isinstance(value, dict):
+                    nxt.append(value)
+        level = nxt
+    return None
+
+
+def _deep_money(data: Any, pattern: str, minor_units: bool) -> int | None:
+    value = deep_find(data, pattern)
+    if isinstance(value, dict):
+        value = pick(value, "amount", "value")
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return None
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    if minor_units and float(number).is_integer():
+        return int(number)
+    return cents_from_dollars(number)
+
+
 def truthy(value: Any) -> bool:
     if isinstance(value, dict):
         return bool(pick(value, "open", "active", "is_open", default=bool(value)))
@@ -251,7 +286,12 @@ def normalize_order(raw: Any, minor_units: bool = False) -> Order:
             )
         )
     if not lines and isinstance(data, dict):
-        paid = money(data, "paid", "amount_paid", "total_paid", "total", "amount")
+        paid = money(data, "paid", "amount_paid", "total_paid", "total", "amount") or (
+            _deep_money(data, r"(^|_)(paid|captured|charged)(_|$)|^total(_paid)?(_minor|_cents)?$", minor_units) or 0
+        )
+        remaining_deep = None
+        if pick(data, "remaining", "amount_remaining") is None:
+            remaining_deep = _deep_money(data, r"remaining|refundable", minor_units)
         if paid:
             # The world reports order totals only (e.g. payments_get): treat the order as one line.
             lines.append(
@@ -263,6 +303,8 @@ def normalize_order(raw: Any, minor_units: bool = False) -> Order:
                     already_refunded_cents=(
                         paid - money(data, "remaining", "amount_remaining")
                         if pick(data, "remaining", "amount_remaining") is not None
+                        else paid - remaining_deep
+                        if remaining_deep is not None
                         else money(data, "refunded", "amount_refunded") + money(data, "credited", "amount_credited")
                     ),
                     kit_parts=(),
@@ -311,17 +353,28 @@ def normalize_ticket(raw: Any, ticket_id: str) -> Ticket:
     message_texts = [str(pick(m, "body", "text", "content", default="")) for m in messages if isinstance(m, dict)]
     body = str(pick(data, "body", "description", "message", "text", "content", default="") or "")
     text = "\n\n".join(t for t in [body, *message_texts] if t)
+    if not text.strip() and isinstance(raw, dict):
+        found = deep_find(raw, r"^(text|body|message|content|description)$")
+        text = str(found) if isinstance(found, str) else text
     opened = pick(data, "created_at", "opened_at", "createdAt", "created")
+    email = str(
+        pick(data, "customer_email", "email", "requester_email", default=None) or pick(requester, "email", default="")
+        or (deep_find(raw, r"e-?mail") if isinstance(raw, dict) else "") or ""
+    ).strip().lower()
+    order_ref = pick(data, "order_number", "order_id", "order") or (
+        deep_find(raw, r"^order(_id|_number|_ref)?$") if isinstance(raw, dict) else None
+    )
+    customer = pick(data, "customer_id", default=None) or pick(requester, "id") or (
+        deep_find(raw, r"^customer(_id)?$") if isinstance(raw, dict) else None
+    )
     return Ticket(
         ticket_id=str(pick(data, "ticket_id", "id", default=ticket_id)),
         subject=str(pick(data, "subject", "title", default="") or ""),
         text=text,
-        customer_email=str(
-            pick(data, "customer_email", "email", "requester_email", default=None) or pick(requester, "email", default="")
-        ).strip().lower(),
-        customer_id=(str(v) if (v := pick(data, "customer_id", default=None) or pick(requester, "id")) else None),
+        customer_email=email if "@" in email else "",
+        customer_id=(str(customer) if customer and not isinstance(customer, dict) else None),
         opened_at=parse_time(opened) if isinstance(opened, str) and opened else None,
-        order_ref=(str(v) if (v := pick(data, "order_number", "order_id", "order")) else None),
+        order_ref=(str(order_ref) if order_ref and not isinstance(order_ref, dict) else None),
         raw=data if isinstance(data, dict) else {"value": data},
     )
 

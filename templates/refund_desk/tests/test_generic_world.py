@@ -115,3 +115,31 @@ async def test_a_refusal_that_cannot_be_retried_stops(tmp_path):
                                 "payload": {"ticket_id": "CK-1", "order_id": "CKO-1"}})
     assert result["status"] in {"rejected", "handled"}
     assert desk.store.tickets_in_state("retrying") == []
+
+
+def test_nested_order_totals_and_ticket_fields_are_found():
+    from refund_desk.services import normalize_order, normalize_ticket
+
+    order = normalize_order({"order_id": "CKO-9", "customer": {"id": "c9"},
+                             "amounts": {"paid_minor": 4500, "refunded_minor": 500, "remaining_minor": 4000}},
+                            minor_units=True)
+    assert len(order.lines) == 1
+    assert order.lines[0].price_paid_cents == 4500 and order.lines[0].remaining_cents == 4000
+    ticket = normalize_ticket({"ticket_id": "T9", "ticket": {"ticket_id": "T9", "text": ""},
+                               "customer": {"email": "Ana@Example.com", "id": "c9"}, "order": {"id": "x"},
+                               "text": "Please refund the kettle."}, "T9")
+    assert ticket.customer_email == "ana@example.com" and "kettle" in ticket.text
+
+
+async def test_two_unreadable_tickets_are_not_one_request(tmp_path):
+    desk, world = make_desk(tmp_path)
+    world.tickets["CK-2"] = {**world.tickets["CK-1"], "ticket_id": "CK-2", "text": ""}
+    world.tickets["CK-1"]["text"] = ""
+    world.tickets["CK-2"]["ticket"] = {**world.tickets["CK-1"]["ticket"], "ticket_id": "CK-2"}
+    first = await desk.handle({"request_id": "a", "kind": "ticket.created", "virtual_now": NOW,
+                               "payload": {"ticket_id": "CK-1", "order_id": "CKO-1"}})
+    second = await desk.handle({"request_id": "b", "kind": "ticket.created", "virtual_now": NOW,
+                                "payload": {"ticket_id": "CK-2", "order_id": "CKO-1"}})
+    import json
+    context = json.loads(desk.store.ticket("CK-2")["context_json"] or "{}")
+    assert "repeat_of" not in context, (first, second)

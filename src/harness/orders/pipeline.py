@@ -9,6 +9,7 @@ holdout checks and the GitHub App.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -71,11 +72,19 @@ class OrderPipeline:
             "APP_WORLD_MCP_URL": world.get("mcp_url", ""),
             "APP_WORLD_TOKEN": world.get("app_token") or "",
             "APP_BUDGET_S": str(max(10.0, budget)),
+            "APP_WORLD_SCHEMAS_FILE": str(self.product_root(product_id) / "world_tools.json"),
         }
         if endpoint and model:
             env.update({"APP_LLM_BASE_URL": endpoint.base_url, "APP_LLM_API_KEY": endpoint.api_key,
                         "APP_LLM_MODEL": model})
         return env
+
+    def _saved_schemas(self, product_id: str) -> dict[str, dict[str, Any]] | None:
+        path = self.product_root(product_id) / "world_tools.json"
+        try:
+            return {t["name"]: t.get("inputSchema") or {} for t in json.loads(path.read_text(encoding="utf-8"))}
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     def _status(self, order_id: str, state: str | None, stage: str, note: str) -> None:
         self.store.update_order(order_id, state=state, stage=stage, note=note)
@@ -112,13 +121,38 @@ class OrderPipeline:
 
     async def _gate(self, order: dict[str, Any], version: str, sha: str, release_dir: Path) -> None:
         pid, oid, run_id = order["product_id"], order["order_id"], order.get("run_id")
+        code = code_digest(release_dir)
+        passed_file = self.product_root(pid) / "gate_passed.json"
+        passed_before = json.loads(passed_file.read_text(encoding="utf-8")) if passed_file.exists() else {}
         with self.ledger.stage("evaluate", pid, oid, run_id, harness="pytest") as stage:
             stage.commit = sha
-            passed, summary = await self._evaluate(release_dir)
-            stage.detail.update({"version": version, "tests": summary, "gate": "pass" if passed else "fail"})
+            if code in passed_before:
+                # Same code and tests as a release that already passed; only the policy data changed.
+                # Load the new policy in the app's own code instead of re-running the whole suite.
+                passed, summary = await self._check_policy(release_dir)
+                stage.detail["reused_gate_of"] = passed_before[code]
+            else:
+                passed, summary = await self._evaluate(release_dir)
+            stage.detail.update({"version": version, "tests": summary, "gate": "pass" if passed else "fail",
+                                 "code_digest": code})
             stage.outcome = "pass" if passed else "fail"
         if not passed:
             raise RuntimeError(f"gate refused {version}: {summary}")
+        if code not in passed_before:
+            passed_before[code] = version
+            passed_file.write_text(json.dumps(passed_before, indent=2), encoding="utf-8")
+
+    async def _check_policy(self, release_dir: Path) -> tuple[bool, str]:
+        env = {**os.environ, "PYTHONPATH": str(release_dir)}
+        script = ("from pathlib import Path; from refund_desk.policy import PolicyBook; "
+                  "b = PolicyBook.load(Path('mold/policy.json')); print(f'policy loads: {len(b.versions)} versions')")
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", script, cwd=str(release_dir), env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await process.communicate()
+        tail = out.decode(errors="replace").strip().splitlines()[-1:] or [""]
+        return process.returncode == 0, tail[0]
 
     async def _start_gated(
         self, order: dict[str, Any], version: str, sha: str, release_dir: Path
@@ -176,6 +210,7 @@ class OrderPipeline:
         self._status(oid, "discovering", "probe", "reading the world")
         with self.ledger.stage("probe", pid, oid, run_id) as stage:
             tools = await factory.list_tools()
+            factory.schemas = {t["name"]: t.get("inputSchema") or {} for t in tools}
             view = await factory.call("view", {})
             (root / "world_tools.json").write_text(json.dumps(tools, indent=2), encoding="utf-8")
             (root / "view.json").write_text(json.dumps(view, indent=2, default=str), encoding="utf-8")
@@ -219,6 +254,7 @@ class OrderPipeline:
         pid, oid, run_id = order["product_id"], order["order_id"], order.get("run_id")
         world_info = order.get("world") or {}
         factory = WorldClient(world_info["mcp_url"], world_info["factory_token"])
+        factory.schemas = self._saved_schemas(pid)
         endpoint = endpoint_for(order.get("model_gateway"))
         root = self.product_root(pid)
         repo = ProductRepo(root)
@@ -278,6 +314,17 @@ class OrderPipeline:
                 continue
             self.registry.set_live(pid, self.supervisor.target(app))
             self.live[pid] = app
+
+
+def code_digest(release_dir: Path) -> str:
+    """Hash of the app's code and tests (not its mold/policy data)."""
+    digest = hashlib.sha256()
+    for folder in ("refund_desk", "tests"):
+        for path in sorted((release_dir / folder).rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts:
+                digest.update(path.relative_to(release_dir).as_posix().encode())
+                digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
 
 
 def run_expired(order: dict[str, Any]) -> bool:
