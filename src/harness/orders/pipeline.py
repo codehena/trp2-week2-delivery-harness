@@ -1,0 +1,252 @@
+"""The order pipeline: from an order to a live product, and from a change order to a new live version.
+
+new_product:  probe -> discover -> mold -> implement -> evaluate -> deploy -> mark_build_complete
+change:       read change -> mold v(n+1) -> implement -> evaluate -> start green -> switch -> report_change_live
+Each stage is one ledger entry. M2 builds from the refund-desk template; M3 adds the builder agent,
+holdout checks and the GitHub App.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from harness.config import Settings
+from harness.deploy.supervisor import AppProcess, Supervisor
+from harness.discovery import refund_desk as playbook
+from harness.forge.local_git import ProductRepo
+from harness.ledger import Ledger
+from harness.llm import endpoint_for, model_for
+from harness.store.db import Store
+from harness.traffic.router import VersionRegistry
+from harness.world.client import WorldClient
+
+log = logging.getLogger("harness.pipeline")
+
+APP_MODULE = "refund_desk.server"
+
+
+class OrderPipeline:
+    def __init__(self, settings: Settings, store: Store, registry: VersionRegistry, supervisor: Supervisor):
+        self.settings = settings
+        self.store = store
+        self.registry = registry
+        self.supervisor = supervisor
+        self.ledger = Ledger(settings.records_dir)
+        self.live: dict[str, AppProcess] = {}
+        self._background: set[asyncio.Task[Any]] = set()
+
+    def product_root(self, product_id: str) -> Path:
+        return self.settings.data_dir / "products" / product_id
+
+    async def __call__(self, order: dict[str, Any]) -> None:
+        if order["kind"] == "change":
+            await self.change(order)
+        else:
+            await self.new_product(order)
+
+    # ---- helpers ----------------------------------------------------------------------------------
+
+    def _app_env(self, product_id: str, order: dict[str, Any]) -> dict[str, str]:
+        world = order.get("world") or {}
+        endpoint = endpoint_for(order.get("model_gateway"))
+        model = model_for("extract")
+        budget = self.settings.default_deliver_deadline_s - self.settings.deliver_safety_margin_s - 5
+        env = {
+            "APP_DATA_DIR": str(self.product_root(product_id) / "appdata"),
+            "APP_WORLD_MCP_URL": world.get("mcp_url", ""),
+            "APP_WORLD_TOKEN": world.get("app_token") or "",
+            "APP_BUDGET_S": str(max(10.0, budget)),
+        }
+        if endpoint and model:
+            env.update({"APP_LLM_BASE_URL": endpoint.base_url, "APP_LLM_API_KEY": endpoint.api_key,
+                        "APP_LLM_MODEL": model})
+        return env
+
+    def _status(self, order_id: str, state: str | None, stage: str, note: str) -> None:
+        self.store.update_order(order_id, state=state, stage=stage, note=note)
+        log.info("order %s: %s/%s %s", order_id, state, stage, note)
+
+    async def _evaluate(self, release_dir: Path) -> tuple[bool, str]:
+        env = {**os.environ, "PYTHONPATH": str(release_dir)}
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", cwd=str(release_dir), env=env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+        out, _ = await process.communicate()
+        tail = out.decode(errors="replace").strip().splitlines()[-1:] or [""]
+        return process.returncode == 0, tail[0]
+
+    async def _build_release(
+        self, order: dict[str, Any], repo: ProductRepo, mold: dict[str, Any], version: str, message: str
+    ) -> tuple[str, Path]:
+        pid, oid, run_id = order["product_id"], order["order_id"], order.get("run_id")
+        with self.ledger.stage("implement", pid, oid, run_id, harness="template-copy") as stage:
+            await repo.init()
+            template = self.settings.templates_dir / "refund_desk"
+            repo.copy_tree(template / "refund_desk", "refund_desk")
+            repo.copy_tree(template / "tests", "tests")
+            repo.write("pytest.ini", (template / "pytest.ini").read_text(encoding="utf-8"))
+            repo.write("mold/mold.json", json.dumps(mold, indent=2) + "\n")
+            repo.write("mold/policy.json", json.dumps(playbook.policy_book_json(mold), indent=2) + "\n")
+            repo.write("README.md", _product_readme(mold, version))
+            sha = await repo.commit(f"{message}\n\nRun: {run_id}\nOrder: {oid}\nStage-Run: {stage.id}\nVersion: {version}")
+            stage.commit = sha
+            stage.detail["version"] = version
+        release_dir = await repo.export(version, sha)
+        with self.ledger.stage("evaluate", pid, oid, run_id, harness="pytest") as stage:
+            stage.commit = sha
+            passed, summary = await self._evaluate(release_dir)
+            stage.detail.update({"version": version, "tests": summary, "gate": "pass" if passed else "fail"})
+            stage.outcome = "pass" if passed else "fail"
+        if not passed:
+            raise RuntimeError(f"gate refused {version}: {summary}")
+        return sha, release_dir
+
+    def _record_release(self, order: dict[str, Any], version: str, sha: str, app: AppProcess) -> dict[str, Any]:
+        release = {
+            "product_id": order["product_id"],
+            "version": version,
+            "repo_url": (self.product_root(order["product_id"]) / "repo").as_uri(),
+            "commit_sha": sha,
+            "notes": f"{version} built by trp2-harness in run {order.get('run_id')}; port {app.port}",
+        }
+        releases = self.settings.records_dir / "ledger" / "releases.jsonl"
+        releases.parent.mkdir(parents=True, exist_ok=True)
+        with releases.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({**release, "order_id": order["order_id"], "run_id": order.get("run_id"),
+                                 "virtual_now": order.get("virtual_now"), "kind": order["kind"]}) + "\n")
+        return release
+
+    # ---- new product --------------------------------------------------------------------------------
+
+    async def new_product(self, order: dict[str, Any]) -> None:
+        pid, oid, run_id = order["product_id"], order["order_id"], order.get("run_id")
+        world_info = order.get("world") or {}
+        factory = WorldClient(world_info["mcp_url"], world_info["factory_token"])
+        endpoint = endpoint_for(order.get("model_gateway"))
+        root = self.product_root(pid)
+        root.mkdir(parents=True, exist_ok=True)
+
+        self._status(oid, "discovering", "probe", "reading the world")
+        with self.ledger.stage("probe", pid, oid, run_id) as stage:
+            tools = await factory.list_tools()
+            view = await factory.call("view", {})
+            (root / "world_tools.json").write_text(json.dumps(tools, indent=2), encoding="utf-8")
+            (root / "view.json").write_text(json.dumps(view, indent=2, default=str), encoding="utf-8")
+            stage.detail["tools"] = len(tools)
+
+        self._status(oid, "discovering", "discover", "asking the client's people")
+        with self.ledger.stage("discover", pid, oid, run_id) as stage:
+            exchanges = await playbook.discover(factory, order, self.settings.records_dir, view, stage)
+
+        with self.ledger.stage("mold", pid, oid, run_id) as stage:
+            params = await playbook.read_params(exchanges, endpoint, stage)
+            mold = playbook.build_mold(order, exchanges, params, "policy-v1")
+            defaults = [n for n, p in mold["policy"]["versions"][0]["params"].items() if p["source"] == "DEFAULT"]
+            stage.detail.update({"defaults": defaults, "from_conversation": len(mold["policy"]["versions"][0]["params"]) - len(defaults)})
+
+        self._status(oid, "building", "implement", "building v1 from the mold")
+        repo = ProductRepo(root)
+        version = "v1"
+        sha, release_dir = await self._build_release(order, repo, mold, version, "Build refund desk v1 from mold v1")
+
+        self._status(oid, "deploying", "deploy", f"starting {version}")
+        with self.ledger.stage("deploy", pid, oid, run_id) as stage:
+            app = await self.supervisor.start(pid, version, release_dir, self._app_env(pid, order), APP_MODULE)
+            self.registry.set_live(pid, self.supervisor.target(app))
+            self.live[pid] = app
+            self.store.set_live_version(pid, version)
+            stage.commit = sha
+            stage.detail.update({"version": version, "port": app.port})
+            release = self._record_release(order, version, sha, app)
+
+        with self.ledger.stage("release", pid, oid, run_id) as stage:
+            stage.commit = sha
+            result = await factory.call_fitted("mark_build_complete", {"order_id": oid, "release": release})
+            stage.detail["mark_build_complete"] = result
+        self.store.update_order(oid, state="live", stage="live", note=f"{version} live", release=release)
+
+    # ---- change -----------------------------------------------------------------------------------
+
+    async def change(self, order: dict[str, Any]) -> None:
+        pid, oid, run_id = order["product_id"], order["order_id"], order.get("run_id")
+        world_info = order.get("world") or {}
+        factory = WorldClient(world_info["mcp_url"], world_info["factory_token"])
+        endpoint = endpoint_for(order.get("model_gateway"))
+        root = self.product_root(pid)
+        repo = ProductRepo(root)
+        blue = self.live.get(pid)
+        if blue is None:
+            raise RuntimeError(f"no live version of {pid} to change")
+
+        self._status(oid, "discovering", "read_change", "reading the change order")
+        with self.ledger.stage("mold", pid, oid, run_id) as stage:
+            mold = json.loads((repo.repo / "mold" / "mold.json").read_text(encoding="utf-8"))
+            change = await playbook.read_change(order.get("request_text") or "", endpoint, stage)
+            version_number = len(mold["policy"]["versions"]) + 1
+            mold = playbook.apply_change(mold, change, order, f"policy-v{version_number}")
+            stage.detail.update({"read_as": change, "effective_from": order.get("virtual_now")})
+
+        self._status(oid, "building", "implement", "building the change")
+        version = f"v{int(blue.version.lstrip('v')) + 1}"
+        sha, release_dir = await self._build_release(
+            order, repo, mold, version, f"Apply change order {oid}: policy-v{version_number}"
+        )
+
+        self._status(oid, "deploying", "switch", f"starting {version} beside {blue.version}")
+        with self.ledger.stage("deploy", pid, oid, run_id) as stage:
+            env = self._app_env(pid, order)
+            green = await self.supervisor.start(pid, version, release_dir, env, APP_MODULE)
+            previous = self.registry.set_live(pid, self.supervisor.target(green))
+            self.live[pid] = green
+            self.store.set_live_version(pid, version)
+            stage.commit = sha
+            stage.detail.update({"version": version, "previous": previous.version if previous else None,
+                                 "port": green.port})
+            release = self._record_release(order, version, sha, green)
+        task = asyncio.create_task(self.supervisor.retire(blue))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+        with self.ledger.stage("release", pid, oid, run_id) as stage:
+            stage.commit = sha
+            result = await factory.call_fitted(
+                "report_change_live", {"order_id": oid, "version": version, "commit_sha": sha}
+            )
+            stage.detail["report_change_live"] = result
+        self.store.update_order(oid, state="live", stage="live", note=f"{version} live", release=release)
+
+    # ---- restart ----------------------------------------------------------------------------------
+
+    async def restore(self) -> None:
+        """After a harness restart, start each product's live version again from its release folder."""
+        for pid, version, order in self.store.live_products():
+            release_dir = self.product_root(pid) / "releases" / version
+            if not release_dir.exists() or order is None:
+                continue
+            try:
+                app = await self.supervisor.start(pid, version, release_dir, self._app_env(pid, order), APP_MODULE)
+            except Exception:  # noqa: BLE001
+                log.exception("could not restore %s %s", pid, version)
+                continue
+            self.registry.set_live(pid, self.supervisor.target(app))
+            self.live[pid] = app
+
+
+def _product_readme(mold: dict[str, Any], version: str) -> str:
+    versions = ", ".join(v["version"] for v in mold["policy"]["versions"])
+    return (
+        f"# {mold.get('client_name') or mold['product_id']}: refund desk\n\n"
+        f"Built and released by trp2-harness. Current release: {version}. Policy versions: {versions}.\n\n"
+        f"- `mold/mold.json`: what this app does and why (rules, parameters with their sources, defaults).\n"
+        f"- `mold/policy.json`: the policy as data the app loads.\n"
+        f"- `refund_desk/`: the app. Decisions are plain code (`engine.py`); a model only reads messages "
+        f"(`extract.py`).\n"
+        f"- `tests/`: the builder's tests. The holdout checks live elsewhere.\n"
+    )

@@ -1,0 +1,38 @@
+[project]
+name = "trp2-harness"
+version = "0.1.0"
+description = "TRP2 Week 2 verified delivery harness (Factory contract v1)"
+authors = [
+    { name = "Henok Husen", email = "hhena305@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "mcp[cli]>=2.3.0",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "starlette>=1.10.0",
+    "uvicorn>=0.57.0",
+]
+
+[project.scripts]
+trp2-harness = "harness.frontdoor.app:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
+
+[tool.uv.build-backend]
+module-name = "harness"
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "templates/refund_desk/tests"]
+pythonpath = ["src", "templates/refund_desk"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
