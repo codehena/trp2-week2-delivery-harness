@@ -342,3 +342,11 @@ def test_unstated_deductions_default_to_zero():
     halden = build_mold(order, [page], {}, "policy-v1")["policy"]["versions"][0]["params"]
     assert halden["label_fee_cents"]["value"] == 800 and halden["label_fee_cents"]["source"] == "conversation"
     assert halden["incomplete_deduction_pct"]["value"] == 15
+
+
+def test_unstated_signature_uses_the_client_name():
+    from harness.discovery.refund_desk import Exchange, build_mold
+
+    order = {"order_id": "o", "product_id": "p", "client_name": "Contract check shop", "request_text": "r"}
+    params = build_mold(order, [Exchange("sam", "q", "Ask me anything.", 0.0, "q01")], {}, "v1")["policy"]["versions"][0]["params"]
+    assert params["signature"]["value"] == "Contract check shop Support"

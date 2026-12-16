@@ -291,6 +291,11 @@ def build_mold(
         elif stated is not None:
             params[name] = {"value": spec["default"], "source": "conversation", "qa_ids": stated[0],
                             "quote": stated[1], "rule": spec["rule"], "read_by": "pattern"}
+        elif name == "signature":
+            # Sign as the client, not as the playbook's example shop.
+            client = str(order.get("client_name") or "").strip()
+            params[name] = {"value": f"{client} Support" if client else spec["default"], "source": "DEFAULT",
+                            "rule": spec["rule"], "reason": "no answer gives a sign-off; the client's name is used"}
         elif "unstated" in spec:
             params[name] = {"value": spec["unstated"], "source": "DEFAULT", "rule": spec["rule"],
                             "reason": "no answer or policy page states this deduction, so none is taken"}

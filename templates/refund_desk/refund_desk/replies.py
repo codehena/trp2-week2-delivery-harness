@@ -82,7 +82,7 @@ def completed(decision: Decision, policy: PolicyVersion, *, replacement_sent: bo
     label = (
         "Your return label is free."
         if label_free
-        else (f"The {fmt(policy.label_fee_cents)} return label fee has been deducted." if "R5" in decision.rules else "")
+        else (f"The {fmt(policy.label_fee_cents)} return label fee has been deducted." if "R5" in decision.rules and policy.label_fee_cents > 0 else "")
     )
     body = f"{text}, under {_clauses(decision.rules)}."
     if label and (decision.refund_cents or decision.credit_cents or replacement_sent):

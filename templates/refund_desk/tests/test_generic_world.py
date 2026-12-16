@@ -181,3 +181,20 @@ async def test_contract_check_tickets_refund_what_they_ask(tmp_path):
                                 "payload": {"ticket_id": "CK-1", "order_id": "CKO-1"}})
     assert result["status"] == "handled", result
     assert [r["amount"] for r in world.refunds] == [500]
+
+
+async def test_no_fee_means_no_fee_sentence_and_no_r5(tmp_path):
+    from refund_desk.policy import PolicyVersion
+
+    world = SchemaWorld()
+    world.tickets["CK-1"]["text"] = "Please refund order CKO-1, 45.00."
+    services = Services(world.call, world.schemas, base_delay_s=0.01, max_delay_s=0.02)
+    store = AppStore(tmp_path / "app.sqlite3")
+    extractor = Extractor(base_url=None, api_key=None, model=None, cache=store)
+    neutral = PolicyVersion(version="policy-v1", label_fee_cents=0, incomplete_deduction_pct=0, signature="Shop Support")
+    desk = RefundDesk(services, PolicyBook((neutral,)), store, extractor, version="1.0.0", budget_s=5)
+    result = await desk.handle({"request_id": "CK-1", "kind": "ticket.created", "virtual_now": NOW,
+                                "payload": {"ticket_id": "CK-1", "order_id": "CKO-1"}})
+    assert "R5" not in result["summary"]
+    reply = next(args["text"] for tool, args in world.calls if tool == "helpdesk_reply")
+    assert "label fee" not in reply and reply.rstrip().endswith("Shop Support")

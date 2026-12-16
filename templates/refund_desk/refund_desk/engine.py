@@ -175,7 +175,7 @@ def decide(
 
     # R5: the label fee is deducted once per return, unless the return is Halden Trail's error.
     free_label = halden_error
-    if not halden_error and (refund_alloc or credit_alloc or offer_alloc):
+    if not halden_error and policy.label_fee_cents > 0 and (refund_alloc or credit_alloc or offer_alloc):
         rules.add("R5")
         fee = policy.label_fee_cents
         for bucket in (refund_alloc, credit_alloc, offer_alloc):
