@@ -191,11 +191,15 @@ async def read_policy_pages(world: WorldClient, order: dict[str, Any], log_path:
     )
     pages: list[Exchange] = []
     for n, item in enumerate(items[:6], start=1):
-        page_id = item if isinstance(item, str) else (item.get("id") or item.get("policy_id") or item.get("slug"))
+        page_id = item if isinstance(item, str) else (
+            item.get("page_id") or item.get("id") or item.get("policy_id") or item.get("slug")
+        )
         if not page_id:
             continue
         try:
-            raw = await world.call_fitted("policy_read", {"policy_id": page_id, "id": page_id, "slug": page_id})
+            raw = await world.call_fitted(
+                "policy_read", {"page_id": page_id, "policy_id": page_id, "id": page_id, "slug": page_id}
+            )
         except Exception as exc:  # noqa: BLE001
             stage.detail.setdefault("unanswered", []).append({"policy": page_id, "error": str(exc)[:200]})
             continue

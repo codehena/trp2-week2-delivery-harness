@@ -67,14 +67,14 @@ CAPABILITIES: dict[str, list[str]] = {
     "customer_returns": [r"customer_returns$", r"^(helpdesk|payments)_returns?(_count|_history)?$"],
     "get_order": [r"^payments_get_order$", r"^orders_get$", r"^payments_get$", r"^(payments|orders)_get_order$"],
     "find_orders": [r"^payments_find_orders$", r"find_orders$", r"^orders_search$", r"^payments_search$"],
-    "refund": [r"^payments_refund$", r"refund$"],
-    "credit": [r"^payments_credit$", r"^payments_issue_credit$", r"(issue_)?credit$"],
+    "refund": [r"^payments_refund$", r"^payments_refund_line$", r"refund(_line)?$"],
+    "credit": [r"^payments_credit$", r"^payments_credit_line$", r"^payments_issue_credit$", r"(issue_)?credit(_line)?$"],
     "replacement": [r"^payments_replacement$", r"replacement$"],
     "label": [r"^payments_label$", r"_label$"],
     "request_approval": [r"^teamchat_request_approval$", r"request_approval$"],
     "reply": [r"^helpdesk_reply$", r"_reply$"],
     "note": [r"^helpdesk_note$", r"_(internal_)?note$"],
-    "set_status": [r"^helpdesk_set_status$", r"set_status$"],
+    "set_status": [r"^helpdesk_set_status$", r"^helpdesk_set_ticket_status$", r"set_(ticket_)?status$"],
     "post": [r"^teamchat_post$", r"^teamchat_send$"],
 }
 DEFAULT_TOOL = {cap: patterns[0].strip("^$") for cap, patterns in CAPABILITIES.items()}
@@ -99,8 +99,11 @@ FILLS: dict[str, list[str]] = {
 }
 
 
-class Unsupported(RuntimeError):
-    """The world publishes no tool for this capability."""
+class Unsupported(ServiceError):
+    """The world publishes no tool for this capability (a refusal no retry can fix)."""
+
+    def __init__(self, detail: str):
+        super().__init__("unsupported", detail, transient=False)
 
 ARG_SYNONYMS: dict[str, list[str]] = {
     "ticket_id": ["ticket_id", "ticketId", "ticket", "id"],
@@ -265,7 +268,19 @@ def normalize_order(raw: Any, minor_units: bool = False) -> Order:
         return money_field(item, *names, minor_units=minor_units)
 
     lines = []
+    shipping_line_id: str | None = None
+    shipping_from_line = 0
+    ship = pick(data, "shipping_line", "shipping", default=None) if isinstance(data, dict) else None
+    if isinstance(ship, dict):
+        # Halden: the order's shipping is its own line, refunded by its own line_id.
+        shipping_line_id = str(pick(ship, "line_id", "id", default="") or "") or None
+        shipping_from_line = money(ship, "price_paid", "paid", "amount", "price", "fee")
     for i, item in enumerate(pick(data, "lines", "items", "line_items", default=[]) or []):
+        kind = str(pick(item, "kind", "type", "line_type", default="") or "").lower()
+        if kind == "shipping" or str(pick(item, "line_id", "id", default="")).lower() in {"shipping", "ship"}:
+            shipping_line_id = str(pick(item, "line_id", "id", default="shipping"))
+            shipping_from_line = money(item, "price_paid", "paid", "amount", "price")
+            continue
         parts = tuple(
             KitPart(
                 part_id=str(pick(p, "part_id", "id", "sku", "name", default=f"p{j}")),
@@ -280,8 +295,12 @@ def normalize_order(raw: Any, minor_units: bool = False) -> Order:
                 name=str(pick(item, "name", "title", "product", "description", default="item")),
                 price_paid_cents=money(item, "price_paid", "paid", "price", "amount_paid", "amount"),
                 final_sale=truthy(pick(item, "final_sale", "is_final_sale", "finalSale", default=False)),
-                already_refunded_cents=money(item, "already_refunded", "refunded", "amount_refunded")
-                + money(item, "credited", "amount_credited"),
+                already_refunded_cents=(
+                    money(item, "price_paid", "paid", "price", "amount_paid", "amount") - money(item, "remaining")
+                    if pick(item, "remaining", "remaining_cents") is not None
+                    else money(item, "already_refunded", "refunded", "amount_refunded")
+                    + money(item, "credited", "amount_credited")
+                ),
                 kit_parts=parts,
             )
         )
@@ -319,7 +338,10 @@ def normalize_order(raw: Any, minor_units: bool = False) -> Order:
         delivered_on=parse_date(delivered) if delivered else date.min,
         lines=tuple(lines),
         gift=truthy(pick(data, "gift", "is_gift", "gift_flag", default=False)),
-        shipping_fee_cents=money(data, "shipping_fee", "shipping", "shipping_cost"),
+        shipping_fee_cents=shipping_from_line or (
+            0 if isinstance(ship, dict) else money(data, "shipping_fee", "shipping", "shipping_cost")
+        ),
+        shipping_line_id=shipping_line_id,
         open_dispute=truthy(pick(data, "open_dispute", "dispute", "has_open_dispute", "disputed", default=False)),
     )
 
@@ -548,11 +570,18 @@ class Services:
             },
         )
 
-    async def credit(self, order_id: str, cents: int, key: str, reason: str, email: str | None = None):
+    async def credit(self, order_id: str, cents: int, key: str, reason: str, email: str | None = None,
+                     line_id: str | None = None, customer: str | None = None):
         return await self.call_capability(
             "credit",
-            {"order_id": order_id, "amount": cents, "idempotency_key": key, "reason": reason, "recipient_email": email},
+            {"order_id": order_id, "line_id": line_id, "amount": cents, "idempotency_key": key, "reason": reason,
+             "customer": customer or email, "recipient_email": email},
         )
+
+    def takes_line_id(self, capability: str) -> bool:
+        tool = self.tool_for(capability)
+        props = ((self.schemas.get(tool) or {}).get("properties") or {}) if tool else {}
+        return any(name in props for name in ARG_SYNONYMS["line_id"][:3])
 
     async def replacement(self, order_id: str, line_id: str, key: str) -> bool:
         """True when a replacement was sent; False when out of stock (or the world cannot send one)."""
@@ -576,8 +605,10 @@ class Services:
                 return False
         return "out of stock" not in text and "out_of_stock" not in text
 
-    async def label(self, order_id: str, free: bool, key: str):
-        return await self.optional("label", {"order_id": order_id, "free": free, "idempotency_key": key})
+    async def label(self, order_id: str, free: bool, key: str, line_id: str | None = None):
+        return await self.optional(
+            "label", {"order_id": order_id, "line_id": line_id, "free": free, "idempotency_key": key}
+        )
 
     async def request_approval(self, channel: str, cents: int, summary: str, key: str, subject: str = "") -> str:
         raw = await self.call_capability(

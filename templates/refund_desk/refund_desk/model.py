@@ -56,6 +56,7 @@ class Order:
     shipping_fee_cents: int = 0
     open_dispute: bool = False
     customer_id: str | None = None
+    shipping_line_id: str | None = None  # when shipping is its own order line (Halden)
 
     def line(self, line_id: str) -> OrderLine | None:
         return next((line for line in self.lines if line.line_id == line_id), None)

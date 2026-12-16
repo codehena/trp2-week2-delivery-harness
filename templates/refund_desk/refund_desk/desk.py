@@ -245,6 +245,8 @@ class RefundDesk:
             context["requested_cents"] = requested
         context.update(
             {
+                "shipping_line_id": order.shipping_line_id,
+                "customer_id": order.customer_id or ticket.customer_id,
                 "order_id": order.order_id,
                 "order_email": order.customer_email,
                 "recent_returns": recent,
@@ -394,17 +396,34 @@ class RefundDesk:
             if cents <= 0:
                 continue
             key = f"refund:{rkey}:{line_id}"
-            if line_id == SHIPPING:
+            if line_id == SHIPPING and context.get("shipping_line_id"):
+                # Shipping is its own order line in this world: refund it by that line.
+                await self._step(key, t, s.refund, order_id, context["shipping_line_id"], cents, key, reason)
+            elif line_id == SHIPPING:
                 await self._step(key, t, s.refund, order_id, None, cents, key, reason, True)
             else:
                 await self._step(key, t, s.refund, order_id, line_id, cents, key, reason)
         if decision.credit_cents > 0:
-            key = f"credit:{rkey}"
-            await self._step(key, t, s.credit, order_id, decision.credit_cents, key, reason,
-                             context.get("customer_email") or None)
+            email = context.get("customer_email") or None
+            customer = context.get("customer_id") or email
+            allocation = [(lid, c) for lid, c in decision.credit_allocation if c > 0]
+            if s.takes_line_id("credit") and allocation:
+                # Credit tools that work per line (payments_credit_line) get one call per line.
+                for line_id, cents in allocation:
+                    if line_id == SHIPPING:
+                        line_id = context.get("shipping_line_id") or line_id
+                    key = f"credit:{rkey}:{line_id}"
+                    await self._step(key, t, s.credit, order_id, cents, key, reason, email, line_id, customer)
+            else:
+                key = f"credit:{rkey}"
+                await self._step(key, t, s.credit, order_id, decision.credit_cents, key, reason, email, None,
+                                 customer)
         if decision.refund_cents or decision.credit_cents or replacement_sent:
             key = f"label:{rkey}"
-            await self._step(key, t, s.label, order_id, decision.free_label, key)
+            returned = [lid for lid, _ in (decision.refund_allocation + decision.credit_allocation
+                                           + decision.replacement_allocation) if lid != SHIPPING]
+            returned += [line.line_id for line in decision.lines if line.line_id != SHIPPING]
+            await self._step(key, t, s.label, order_id, decision.free_label, key, returned[0] if returned else None)
 
         text = replies.completed(decision, policy, replacement_sent=replacement_sent, label_free=decision.free_label)
         await self._step(f"reply:{t}:done", t, s.reply, t, text, f"reply:{t}:done")
