@@ -448,3 +448,51 @@ async def test_health_reply_does_not_wait_behind_long_polls_and_restart_leftover
         door.store.close()
         server.should_exit = True
         thread.join(timeout=10)
+
+
+async def test_reply_does_not_wait_for_a_slow_ack(tmp_path):
+    """Sim Hours took 2-3 s per call: ack then reply in series missed the 5 s health budget."""
+    relay = StrictRelay()
+    slow = relay.app
+
+    async def app(scope, receive, send):
+        if scope["type"] == "http" and scope.get("method") == "POST":
+            body = b""
+            more = True
+            while more:
+                message = await receive()
+                body += message.get("body", b"")
+                more = message.get("more_body", False)
+            if b"endpoint_inbox_ack" in body:
+                await asyncio.sleep(2.0)
+            replayed = False
+
+            async def replay():
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await receive()
+
+            await slow(scope, replay, send)
+            return
+        await slow(scope, receive, send)
+
+    server, thread, url = _serve(app)
+    door = FrontDoor(make_settings(tmp_path, relay_url=url, relay_key=RELAY_KEY, relay_pollers=2, relay_wait_s=2),
+                     pipeline=_noop_pipeline)
+    loop = RelayLoop(door, door.settings)
+    loop.start()
+    try:
+        await asyncio.sleep(1.5)
+        sent = time.time()
+        relay.inbox.append({"message_id": "h2", "kind": "health", "tool": "describe", "args": {}})
+        while "h2" not in relay.replies:
+            assert time.time() < sent + 10
+            await asyncio.sleep(0.02)
+        assert relay.replies["h2"] - sent < 1.5, f"reply waited for the ack: {relay.replies['h2'] - sent:.1f}s"
+    finally:
+        await loop.stop()
+        door.store.close()
+        server.should_exit = True
+        thread.join(timeout=10)

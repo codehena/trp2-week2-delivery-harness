@@ -4,7 +4,8 @@ For a laptop behind NAT: no public URL, no tunnel, no signatures. The harness co
 https://<sim hours>/api/mcp/relay (Streamable HTTP MCP) with Authorization: Bearer <swrelay.v1...> and
 runs a few pollers, each looping:
 
-    endpoint_inbox_next(wait_s=20) -> endpoint_inbox_ack(message_id) -> handle -> endpoint_reply
+    endpoint_inbox_next(wait_s=15) -> endpoint_inbox_ack(message_id) | handle -> endpoint_reply
+    (the ack is sent first, but handling does not wait for its answer)
 
 Item kinds: call (one of our four tools), health and probe (answered with describe), webhook (a world
 event for a product's app, e.g. approval.decided). Unacknowledged items come back after 30 s with the
@@ -91,6 +92,7 @@ class RelayLoop:
         self.log_path = settings.log_dir / "relay.jsonl"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.handled = 0
+        self._tasks: set[asyncio.Task[Any]] = set()
         self.wait_s = int(getattr(settings, "relay_wait_s", 15) or 15)
 
     def start(self) -> None:
@@ -171,10 +173,23 @@ class RelayLoop:
                 continue
             message_id = str(_first(item, "message_id", "id") or "")
             self._write("item", item)
+            # The ack goes out first, but the reply does not wait for its answer: with Sim Hours taking
+            # 2-3 s per call, ack-then-reply in series missed the 5 s health deadline.
             if message_id:
-                await poll.call_tool("endpoint_inbox_ack", {"message_id": message_id})
+                self._spawn(self._ack(poll, message_id))
             # Handle in the background so a slow delivery does not stop this poller taking the next item.
-            asyncio.create_task(self._handle_and_reply(replies, message_id, item))
+            self._spawn(self._handle_and_reply(replies, message_id, item))
+
+    def _spawn(self, coro: Any) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _ack(self, poll: Client, message_id: str) -> None:
+        try:
+            await poll.call_tool("endpoint_inbox_ack", {"message_id": message_id})
+        except Exception as exc:  # noqa: BLE001 - an unacked item is only re-offered; its reply still counts
+            self._write("ack_failed", {"message_id": message_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
 
     # ---- one item -----------------------------------------------------------------------------
 
