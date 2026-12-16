@@ -66,7 +66,54 @@ QUESTIONS: list[tuple[str, str]] = [
             "and does it include the return the customer is asking about now?"),
     ("sam", "If an approval decision never arrives, should the software check the approval's status in team chat "
             "itself, and how long should it wait first?"),
+    # One topic per question, in the words each person said they answer (Run 2 surfaced 8 of 17 hidden
+    # requirements with broad questions; each person answers one specific topic at a time).
+    ("ivy", "Tell me exactly how R1 works: what counts as unused and in original condition, and how the 30 days "
+            "are counted."),
+    ("ivy", "Tell me exactly how R2 works: who chooses between store credit and an exchange, and what happens "
+            "after day 60."),
+    ("ivy", "Tell me exactly how R3 works for defects: what counts as normal use, what if the replacement is out "
+            "of stock, and what if the customer declines it."),
+    ("ivy", "Tell me exactly how R4 final sale works, including a final-sale item that turns out to be defective."),
+    ("ivy", "Tell me exactly how R5 works: which returns get a free label and the shipping refunded, and when the "
+            "label fee is deducted."),
+    ("ivy", "Tell me exactly how R6 works when part of the order was already refunded or credited."),
+    ("ivy", "Tell me exactly how R7 works for an item returned without one of its parts."),
+    ("ivy", "Tell me exactly how R8 works for gifts: who gets the credit and in what form."),
+    ("ivy", "Tell me exactly how R9 works: what the software should ask the customer, and what it must not do "
+            "until they answer."),
+    ("ivy", "Tell me exactly how R11 works: which tickets go to a person and what the reply should say."),
+    ("ivy", "Tell me exactly how R12 works for returning one part of a kit."),
+    ("ivy", "What must every reply to a customer include, and what must it never say?"),
+    ("tomas", "Tell me about repeat refunds: how should the software make sure a refund never goes out twice?"),
+    ("tomas", "Tell me about approvals: what should the approval request say, and what happens to the refund "
+              "while it waits?"),
+    ("tomas", "Tell me about limits: is there a limit on store credit, exchanges or replacements as well as "
+              "refunds?"),
+    ("tomas", "Tell me about fees: the label fee and shipping, and whether a fee can ever be refunded."),
+    ("tomas", "Tell me about refunds on the books: what should the refund reason say so you can reconcile it?"),
+    ("sam", "Tell me about errors: which errors from the help desk, payments or team chat should be retried, and "
+            "which never?"),
+    ("sam", "Tell me about retries: how long and how often should the software retry, and what if a system is "
+            "down for a while?"),
+    ("sam", "Tell me about the help desk outage last week: what happened, and what should the software do if "
+            "it happens during a shift?"),
+    ("sam", "Tell me about approvals in team chat: how do decisions arrive, can they arrive twice or late, and "
+            "what should the software do then?"),
+    ("sam", "Tell me about our systems: anything about payments, refunds settling or customer ids the software "
+            "must know?"),
+    ("rosa", "Tell me what comes to a person: exactly which tickets should my software pass to your team instead "
+             "of deciding?"),
+    ("rosa", "Tell me about success: what would make you say the software is not working, even if it closes "
+             "tickets?"),
+    ("rosa", "Tell me what should happen when a customer threatens legal action, reports an injury, or has a "
+             "payment dispute open."),
+    ("rosa", "Tell me about customers who return a lot: how should the software treat them?"),
+    ("rosa", "Tell me about the holidays: does anything change in how returns are handled this season?"),
 ]
+
+# ask_person allows 60 questions per order; leave room for the build's own checks.
+MAX_QUESTIONS = 55
 
 PLAYBOOK_RULES = {
     "R1": "Unused items in original condition returned within 30 days of delivery (day of delivery is day 0) get a "
@@ -170,7 +217,7 @@ async def discover(
     log_path = records_dir / "conversations" / order["product_id"] / f"{order['order_id']}.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     exchanges: list[Exchange] = []
-    for i, (persona, question) in enumerate(QUESTIONS, start=1):
+    for i, (persona, question) in enumerate(QUESTIONS[:MAX_QUESTIONS], start=1):
         if persona not in available:
             continue
         try:
