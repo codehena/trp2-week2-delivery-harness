@@ -97,7 +97,8 @@ async def test_gift_return_is_store_credit_to_the_customer(tmp_path):
     result, world = await run(tmp_path, "TK-107", "HO-107")
     assert world.money("payments_refund") == []
     credits = [(a["line_id"], a["amount"], a["customer"]) for t, a in world.calls if t == "payments_credit"]
-    assert credits == [("L1", 8200, "cust-107b")], result
+    # The recipient who wrote in (cust-107), not the buyer on the order (cust-107b): R8.
+    assert credits == [("L1", 8200, "cust-107")], result
 
 
 async def test_final_sale_change_of_mind_is_declined_without_money(tmp_path):
@@ -140,3 +141,9 @@ async def test_arrived_bent_is_damage_on_arrival(tmp_path):
 async def test_final_sale_with_a_hole_after_normal_use_is_a_defect(tmp_path):
     result, world = await run(tmp_path, "TK-130", "HO-130")
     assert "declined" not in result["summary"], result
+
+
+async def test_gift_credit_goes_to_the_recipient_not_the_buyer(tmp_path):
+    result, world = await run(tmp_path, "TK-126", "HO-126")
+    credits = [a["customer"] for t, a in world.calls if t == "payments_credit"]
+    assert credits == ["cust-126"], result

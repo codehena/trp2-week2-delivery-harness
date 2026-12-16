@@ -249,7 +249,9 @@ class RefundDesk:
         context.update(
             {
                 "shipping_line_id": order.shipping_line_id,
-                "customer_id": order.customer_id or ticket.customer_id,
+                # The person who wrote in. On a gift order the order's customer is the buyer, and R8's
+                # store credit belongs to the recipient (Run 3: TK-107/TK-126 credited the buyer).
+                "customer_id": ticket.customer_id or order.customer_id,
                 "order_id": order.order_id,
                 "order_email": order.customer_email,
                 "recent_returns": recent,
