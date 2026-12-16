@@ -249,3 +249,36 @@ async def test_status_check_waits_before_asking(tmp_path):
     desk, _ = make_desk(tmp_path, world)
     await desk.handle(ticket("T2"))
     assert await desk.check_approvals(60) == 0 and world.asked == []
+
+
+async def test_approval_decision_arriving_during_the_request_is_not_lost(tmp_path):
+    """Run 2: approval.decided arrived while the app was still writing its note, found no ticket
+    and was answered 'rejected' (and cached). Now the approval id is recorded first."""
+    import asyncio
+
+    world = halden_examples()
+    desk, _ = make_desk(tmp_path, world)
+    original_note = desk.services.note
+    decided: dict = {}
+
+    async def slow_note(ticket_id, text, key):
+        approval_id = desk.store.ticket("T2")["approval_id"]
+        decided["result"] = asyncio.create_task(desk.handle({
+            "request_id": "wh-early", "kind": "approval.decided", "virtual_now": NOW,
+            "payload": {"approval_id": approval_id, "decision": "approved", "event_id": "evt-early"}}))
+        await asyncio.sleep(0.05)
+        return await original_note(ticket_id, text, key)
+
+    desk.services.note = slow_note
+    first = await desk.handle(ticket("T2"))
+    assert first["status"] == "deferred"
+    early = await decided["result"]
+    assert early["status"] == "handled" and "refunded" in early["summary"], early
+    assert world.money_for("HT-1002")["refund"] == 41200
+
+
+async def test_unknown_approval_is_deferred_not_cached(tmp_path):
+    desk, _ = make_desk(tmp_path)
+    result = await desk.handle({"request_id": "wh-x", "kind": "approval.decided", "virtual_now": NOW,
+                                "payload": {"approval_id": "ap_99", "decision": "approved", "event_id": "evt-x"}})
+    assert result["status"] == "deferred" and desk.store.event("evt-x") is None

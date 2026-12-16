@@ -386,6 +386,9 @@ class RefundDesk:
             approval_id = await self._step(key, t, s.request_approval, policy.approval_channel,
                                            decision.approval_amount_cents, _short(summary, 480), key,
                                            str(context.get("order_id") or t))
+            # Record the approval at once: its decision can arrive before the note below is written
+            # (Run 2: three approval.decided webhooks found no ticket and were answered "rejected").
+            self.store.save_ticket(t, state="awaiting_approval", approval_id=str(approval_id))
             note = f"Waiting for approval {approval_id} in {policy.approval_channel}: {summary}"
             await self._step(f"note:{t}:approval", t, s.note, t, note, f"note:{t}:approval")
             return self._finish(
@@ -456,11 +459,16 @@ class RefundDesk:
         row = self.store.ticket_by_approval(approval_id) if approval_id else None
         if row is None and self.ticket_id_of(payload):
             row = self.store.ticket(self.ticket_id_of(payload))
+        if row is None and payload.get("subject"):
+            # We send the order id as the approval's subject: match a ticket waiting on that order.
+            subject = str(payload["subject"])
+            waiting = [r for r in self.store.tickets_in_state("awaiting_approval")
+                       if subject in (str(r.get("order_id") or ""), r["ticket_id"])]
+            row = waiting[0] if len(waiting) == 1 else None
         if row is None:
-            result = {"status": "rejected", "summary": f"no pending request for approval {approval_id!r}"}
-            if event_id:
-                self.store.save_event(event_id, result)
-            return result
+            # Not ours yet, or not at all. Not cached as the answer: a retry of this webhook, or the
+            # approval status check, can still finish the ticket once its request is recorded.
+            return {"status": "deferred", "summary": f"no pending request for approval {approval_id!r} yet"}
 
         ticket_id = row["ticket_id"]
         async with self._lock(ticket_id):
