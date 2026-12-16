@@ -76,6 +76,7 @@ CAPABILITIES: dict[str, list[str]] = {
     "note": [r"^helpdesk_note$", r"_(internal_)?note$"],
     "set_status": [r"^helpdesk_set_status$", r"^helpdesk_set_ticket_status$", r"set_(ticket_)?status$"],
     "post": [r"^teamchat_post$", r"^teamchat_send$"],
+    "get_approval": [r"^teamchat_get_approval$", r"get_approval$"],
 }
 DEFAULT_TOOL = {cap: patterns[0].strip("^$") for cap, patterns in CAPABILITIES.items()}
 
@@ -619,6 +620,17 @@ class Services:
         if isinstance(raw, dict):
             return str(pick(raw, "approval_id", "id", "approvalId", default=raw))
         return str(raw)
+
+    async def approval_status(self, approval_id: str) -> str | None:
+        """The approval's decision as one lowercase word ("approved", "rejected", "pending"), or None when
+        the world cannot say (no such tool, or an answer we cannot read)."""
+        if self.tool_for("get_approval") is None:
+            return None
+        raw = await self.call_capability("get_approval", {"approval_id": approval_id})
+        value = deep_find(raw, r"^(decision|status|state|outcome|result)$") if isinstance(raw, dict) else raw
+        if isinstance(value, bool):
+            return "approved" if value else None
+        return str(value).strip().lower() if isinstance(value, str) and value.strip() else None
 
     async def reply(self, ticket_id: str, text: str, key: str):
         return await self.call_capability("reply", {"ticket_id": ticket_id, "text": text, "idempotency_key": key})

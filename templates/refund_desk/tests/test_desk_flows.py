@@ -203,3 +203,49 @@ async def test_unreadable_ticket_is_never_decided_from_an_empty_payload(tmp_path
     w.fail_next["helpdesk_get_ticket"] = 0
     await desk.retry_pending()
     assert w.money_for("HT-1001")["refund"] == 17200
+
+
+class ApprovalWorld:
+    """halden_examples plus teamchat_get_approval, whose answers the test sets."""
+
+    def __init__(self):
+        self.inner = halden_examples()
+        self.schemas = {**self.inner.schemas, "teamchat_get_approval": {"properties": {"approval_id": {"type": "string"}}}}
+        self.status: dict[str, str] = {}
+        self.asked: list[str] = []
+
+    async def call(self, tool, args):
+        if tool == "teamchat_get_approval":
+            self.asked.append(args["approval_id"])
+            return {"approval_id": args["approval_id"], "status": self.status.get(args["approval_id"], "pending")}
+        return await self.inner.call(tool, args)
+
+
+async def test_lost_approval_webhook_is_caught_by_the_status_check(tmp_path):
+    world = ApprovalWorld()
+    desk, _ = make_desk(tmp_path, world)
+    first = await desk.handle(ticket("T2"))
+    assert first["status"] == "deferred"
+    approval_id = desk.store.ticket("T2")["approval_id"]
+
+    assert await desk.check_approvals(0) == 0  # still pending: nothing moves
+    assert world.inner.money_for("HT-1002")["refund"] == 0 and world.asked == [approval_id]
+
+    world.status[approval_id] = "approved"
+    desk._approval_polled.clear()
+    assert await desk.check_approvals(0) == 1
+    assert world.inner.money_for("HT-1002")["refund"] == 41200
+
+    late = await desk.handle({"request_id": "wh-late", "kind": "approval.decided", "virtual_now": NOW,
+                              "payload": {"approval_id": approval_id, "decision": "approved", "event_id": "evt-9"}})
+    assert late["status"] == "handled"
+    assert world.inner.money_for("HT-1002")["refund"] == 41200  # the webhook did not refund again
+    desk._approval_polled.clear()
+    assert await desk.check_approvals(0) == 0  # no longer awaiting: not asked again
+
+
+async def test_status_check_waits_before_asking(tmp_path):
+    world = ApprovalWorld()
+    desk, _ = make_desk(tmp_path, world)
+    await desk.handle(ticket("T2"))
+    assert await desk.check_approvals(60) == 0 and world.asked == []

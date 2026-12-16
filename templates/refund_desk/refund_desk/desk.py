@@ -51,6 +51,7 @@ ORDER_REF = re.compile(
 )
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 APPROVED = {"approved", "approve", "yes", "true", "accepted", "granted", "ok"}
+REJECTED = {"rejected", "reject", "denied", "declined", "refused", "no", "false"}
 
 
 class RetryLater(Exception):
@@ -72,6 +73,8 @@ class RefundDesk:
         version: str,
         budget_s: float = 100.0,
     ):
+        self._approval_seen: dict[str, float] = {}
+        self._approval_polled: dict[str, float] = {}
         self.services = services
         self.book = book
         self.store = store
@@ -501,6 +504,34 @@ class RefundDesk:
         return self._finish(t, "handled", "approval rejected: no money moved, handed to a person [R10]")
 
     # ---- background ---------------------------------------------------------------------------
+
+    async def check_approvals(self, wait_s: float = 10.0) -> int:
+        """Safety net for a lost approval.decided webhook: ask team chat for the status of approvals we
+        have waited on for wait_s seconds (real time). A decided approval is handled exactly like the
+        webhook (same path, deduplicated by event id); a webhook arriving later finds it already done."""
+        now = time.monotonic()
+        decided = 0
+        for row in self.store.tickets_in_state("awaiting_approval"):
+            approval_id = row.get("approval_id")
+            if not approval_id:
+                continue
+            first_seen = self._approval_seen.setdefault(approval_id, now)
+            last = self._approval_polled.get(approval_id, 0.0)
+            if now - first_seen < wait_s or now - last < wait_s:
+                continue
+            self._approval_polled[approval_id] = now
+            try:
+                status = await self.services.approval_status(approval_id)
+            except ServiceError as exc:
+                log.info("approval %s: status check failed (%s)", approval_id, exc)
+                continue
+            if status is None or not (status in APPROVED or status in REJECTED):
+                continue  # still pending, or a word we do not trust: keep waiting for the webhook
+            log.info("approval %s decided (%s) by status check; no webhook seen yet", approval_id, status)
+            await self.on_approval({"approval_id": approval_id, "decision": status,
+                                    "event_id": f"status-check:{approval_id}"}, None, None)
+            decided += 1
+        return decided
 
     async def retry_pending(self) -> int:
         """Finish tickets left in a retrying state. Returns how many were finished."""

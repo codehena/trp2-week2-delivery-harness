@@ -162,6 +162,8 @@ def build(env: dict[str, str] | None = None) -> Starlette:
     async def healthz(_: Request) -> JSONResponse:
         return JSONResponse({"ok": True, "version": version, "policies": [v.version for v in book.versions]})
 
+    approval_wait_s = float(env.get("APP_APPROVAL_CHECK_S", "10"))
+
     async def retry_loop() -> None:
         while True:
             await asyncio.sleep(3)
@@ -169,12 +171,17 @@ def build(env: dict[str, str] | None = None) -> Starlette:
                 await desk.retry_pending()
             except Exception:  # noqa: BLE001 - keep the loop alive
                 log.exception("retry loop")
+            try:
+                await desk.check_approvals(approval_wait_s)
+            except Exception:  # noqa: BLE001
+                log.exception("approval check")
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
-        with contextlib.suppress(Exception):
-            await world.load_schemas()
-            services.schemas = world.schemas
+        if not world.schemas:  # the harness's saved tool list saves this round trip
+            with contextlib.suppress(Exception):
+                await world.load_schemas()
+                services.schemas = world.schemas
         task = asyncio.create_task(retry_loop())
         try:
             yield
