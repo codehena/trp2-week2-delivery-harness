@@ -350,3 +350,101 @@ def test_unstated_signature_uses_the_client_name():
     order = {"order_id": "o", "product_id": "p", "client_name": "Contract check shop", "request_text": "r"}
     params = build_mold(order, [Exchange("sam", "q", "Ask me anything.", 0.0, "q01")], {}, "v1")["policy"]["versions"][0]["params"]
     assert params["signature"]["value"] == "Contract check shop Support"
+
+
+class StrictRelay:
+    """Closer to the real relay: requests on one MCP session are served one at a time, long polls
+    really wait, and more than 4 polls at once are refused (leftovers from a restart count too)."""
+
+    def __init__(self, zombie_polls: int = 0, zombie_for_s: float = 0.0) -> None:
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        self.inbox: list[dict[str, Any]] = []
+        self.replies: dict[str, float] = {}
+        self.active_polls = 0
+        self.refused = 0
+        self.zombie_polls, self.zombie_until = zombie_polls, time.time() + zombie_for_s
+        mcp = MCPServer(name="strict-relay")
+
+        @mcp.tool()
+        async def endpoint_inbox_next(wait_s: int = 20) -> dict:
+            zombies = self.zombie_polls if time.time() < self.zombie_until else 0
+            if self.active_polls + zombies >= 4:
+                self.refused += 1
+                raise ToolError("relay_too_many_polls: at most 4 long-polls at once per endpoint")
+            self.active_polls += 1
+            try:
+                deadline = time.time() + wait_s
+                while time.time() < deadline:
+                    if self.inbox:
+                        return {"item": self.inbox.pop(0)}
+                    await asyncio.sleep(0.02)
+                return {"item": None}
+            finally:
+                self.active_polls -= 1
+
+        @mcp.tool()
+        async def endpoint_inbox_ack(message_id: str) -> dict:
+            return {"acked": True}
+
+        @mcp.tool()
+        async def endpoint_reply(message_id: str, output: dict | None = None, error: dict | None = None) -> dict:
+            self.replies.setdefault(message_id, time.time())
+            return {"status": "accepted"}
+
+        inner = mcp.streamable_http_app(
+            stateless_http=False, json_response=True,
+            transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        )
+        locks: dict[str, asyncio.Lock] = {}
+
+        async def asgi(scope, receive, send):
+            if scope["type"] == "lifespan":
+                await inner(scope, receive, send)
+                return
+            session = dict(scope["headers"]).get(b"mcp-session-id", b"").decode()
+            if not session or scope.get("method") != "POST":
+                await inner(scope, receive, send)
+                return
+            async with locks.setdefault(session, asyncio.Lock()):
+                await inner(scope, receive, send)
+
+        self.app = asgi
+
+
+def _serve(app):
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not server.started:
+        assert time.time() < deadline
+        time.sleep(0.05)
+    return server, thread, f"http://127.0.0.1:{port}/mcp"
+
+
+async def test_health_reply_does_not_wait_behind_long_polls_and_restart_leftovers(tmp_path):
+    relay = StrictRelay(zombie_polls=3, zombie_for_s=2.5)  # a restart: 3 old polls still count for 2.5 s
+    server, thread, url = _serve(relay.app)
+    door = FrontDoor(make_settings(tmp_path, relay_url=url, relay_key=RELAY_KEY, relay_pollers=2, relay_wait_s=3),
+                     pipeline=_noop_pipeline)
+    loop = RelayLoop(door, door.settings)
+    loop.start()
+    try:
+        await asyncio.sleep(4.0)  # leftovers gone, both pollers now in their long polls
+        sent = time.time()
+        relay.inbox.append({"message_id": "h1", "kind": "health", "tool": "describe", "args": {}})
+        deadline = sent + 10
+        while "h1" not in relay.replies:
+            assert time.time() < deadline, "no health reply"
+            await asyncio.sleep(0.02)
+        assert relay.replies["h1"] - sent < 1.5, f"health reply took {relay.replies['h1'] - sent:.1f}s"
+        assert relay.refused >= 1  # the leftovers were met, and waited out
+        events = [json.loads(line)["event"] for line in (tmp_path / "logs" / "relay.jsonl").read_text().splitlines()]
+        assert "connection_error" not in events and "poll_waiting" in events
+    finally:
+        await loop.stop()
+        door.store.close()
+        server.should_exit = True
+        thread.join(timeout=10)

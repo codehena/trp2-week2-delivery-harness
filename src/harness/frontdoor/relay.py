@@ -17,8 +17,10 @@ item is logged (secrets redacted) to <data_dir>/logs/relay.jsonl for checking th
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+import random
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -89,6 +91,7 @@ class RelayLoop:
         self.log_path = settings.log_dir / "relay.jsonl"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.handled = 0
+        self.wait_s = int(getattr(settings, "relay_wait_s", 15) or 15)
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name="relay")
@@ -109,22 +112,34 @@ class RelayLoop:
         while not self._stopping.is_set():
             try:
                 headers = {"Authorization": f"Bearer {self.settings.relay_key}"}
-                async with httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(60.0, connect=15.0)) as http:
-                    async with Client(
-                        streamable_http_client(self.settings.relay_url, http_client=http), read_timeout_seconds=60
-                    ) as client:
-                        log.info("relay connected: %s (%d pollers)", self.settings.relay_url, self.settings.relay_pollers)
-                        backoff = 1.0
-                        pollers = [
-                            asyncio.create_task(self._poll(client, n)) for n in range(self.settings.relay_pollers)
-                        ]
-                        try:
-                            done, _ = await asyncio.wait(pollers, return_when=asyncio.FIRST_EXCEPTION)
-                            for task in done:
-                                task.result()
-                        finally:
-                            for task in pollers:
-                                task.cancel()
+                async with contextlib.AsyncExitStack() as stack:
+                    http = await stack.enter_async_context(
+                        httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(60.0, connect=15.0))
+                    )
+
+                    async def session() -> Client:
+                        return await stack.enter_async_context(
+                            Client(streamable_http_client(self.settings.relay_url, http_client=http),
+                                   read_timeout_seconds=60)
+                        )
+
+                    # One session per poller and one for replies: a reply must never queue behind another
+                    # poller's long poll on a shared session (that cost a 5 s health check 10 s).
+                    replies = await session()
+                    poll_sessions = [await session() for _ in range(self.settings.relay_pollers)]
+                    log.info("relay connected: %s (%d pollers)", self.settings.relay_url, len(poll_sessions))
+                    self._write("connected", {"pollers": len(poll_sessions), "wait_s": self.wait_s})
+                    backoff = 1.0
+                    pollers = [
+                        asyncio.create_task(self._poll(poll, replies, n)) for n, poll in enumerate(poll_sessions)
+                    ]
+                    try:
+                        done, _ = await asyncio.wait(pollers, return_when=asyncio.FIRST_EXCEPTION)
+                        for task in done:
+                            task.result()
+                    finally:
+                        for task in pollers:
+                            task.cancel()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - reconnect on anything
@@ -138,11 +153,18 @@ class RelayLoop:
                     pass
                 backoff = min(backoff * 2, 30.0)
 
-    async def _poll(self, client: Client, n: int) -> None:
+    async def _poll(self, poll: Client, replies: Client, n: int) -> None:
+        await asyncio.sleep(n * 0.5)  # stagger the pollers
         while not self._stopping.is_set():
-            result = await client.call_tool("endpoint_inbox_next", {"wait_s": 20})
+            result = await poll.call_tool("endpoint_inbox_next", {"wait_s": self.wait_s})
             data = _payload(result)
             if getattr(result, "is_error", False):
+                if "relay_too_many_polls" in json.dumps(data, default=str):
+                    # Polls from before a restart still count until they time out: this poller waits
+                    # its turn instead of tearing down the connection (which would leave more behind).
+                    self._write("poll_waiting", {"poller": n, "reason": "relay_too_many_polls"})
+                    await asyncio.sleep(3 + random.random() * 3)
+                    continue
                 raise RuntimeError(f"endpoint_inbox_next failed: {data}")
             item = data.get("item") if isinstance(data, dict) else None
             if not item:
@@ -150,9 +172,9 @@ class RelayLoop:
             message_id = str(_first(item, "message_id", "id") or "")
             self._write("item", item)
             if message_id:
-                await client.call_tool("endpoint_inbox_ack", {"message_id": message_id})
+                await poll.call_tool("endpoint_inbox_ack", {"message_id": message_id})
             # Handle in the background so a slow delivery does not stop this poller taking the next item.
-            asyncio.create_task(self._handle_and_reply(client, message_id, item))
+            asyncio.create_task(self._handle_and_reply(replies, message_id, item))
 
     # ---- one item -----------------------------------------------------------------------------
 

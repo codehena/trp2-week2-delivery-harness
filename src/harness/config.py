@@ -39,7 +39,8 @@ class Settings:
     relay_url: str = ""
     relay_key: str = ""
     public_url: str = ""
-    relay_pollers: int = 3
+    relay_pollers: int = 2
+    relay_wait_s: int = 15
 
     @property
     def transport(self) -> str:
@@ -76,5 +77,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env") -> Settings:
         or (env["SIMHOURS_BASE_URL"].rstrip("/") + "/api/mcp/relay" if env.get("SIMHOURS_BASE_URL") else ""),
         relay_key=env.get("SIMHOURS_RELAY_KEY", ""),
         public_url=env.get("HARNESS_PUBLIC_URL", "").rstrip("/"),
-        relay_pollers=max(1, min(4, int(env.get("HARNESS_RELAY_POLLERS", "3")))),
+        # Sim Hours allows 4 long polls per endpoint; 2 leaves room for the old ones after a restart.
+        relay_pollers=max(1, min(3, int(env.get("HARNESS_RELAY_POLLERS", "2")))),
+        relay_wait_s=max(1, min(25, int(env.get("HARNESS_RELAY_WAIT_S", "15")))),
     )
