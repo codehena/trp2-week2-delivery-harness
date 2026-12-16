@@ -276,9 +276,17 @@ def normalize_order(raw: Any, minor_units: bool = False) -> Order:
         # Halden: the order's shipping is its own line, refunded by its own line_id.
         shipping_line_id = str(pick(ship, "line_id", "id", default="") or "") or None
         shipping_from_line = money(ship, "price_paid", "paid", "amount", "price", "fee")
-    for i, item in enumerate(pick(data, "lines", "items", "line_items", default=[]) or []):
+    raw_lines = pick(data, "lines", "items", "line_items", default=[]) or []
+    if isinstance(raw_lines, dict):
+        # Halden: {"L1": {...}, "SHIP": {...}} keyed by line id.
+        raw_lines = [{"line_id": key, **value} if isinstance(value, dict) else {"line_id": key}
+                     for key, value in raw_lines.items()]
+    for i, item in enumerate(raw_lines):
+        if not isinstance(item, dict):
+            continue
         kind = str(pick(item, "kind", "type", "line_type", default="") or "").lower()
-        if kind == "shipping" or str(pick(item, "line_id", "id", default="")).lower() in {"shipping", "ship"}:
+        ident = str(pick(item, "line_id", "id", default="")).lower()
+        if kind == "shipping" or ident in {"shipping", "ship"} or str(item.get("sku", "")).lower() == "shipping":
             shipping_line_id = str(pick(item, "line_id", "id", default="shipping"))
             shipping_from_line = money(item, "price_paid", "paid", "amount", "price")
             continue
@@ -343,7 +351,8 @@ def normalize_order(raw: Any, minor_units: bool = False) -> Order:
             0 if isinstance(ship, dict) else money(data, "shipping_fee", "shipping", "shipping_cost")
         ),
         shipping_line_id=shipping_line_id,
-        open_dispute=truthy(pick(data, "open_dispute", "dispute", "has_open_dispute", "disputed", default=False)),
+        open_dispute=truthy(pick(data, "open_dispute", "dispute_open", "dispute", "has_open_dispute", "disputed",
+                                 default=False)),
     )
 
 

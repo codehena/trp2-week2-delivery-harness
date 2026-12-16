@@ -222,18 +222,25 @@ def keyword_reading(text: str, orders: list[Order]) -> dict[str, Any]:
     order_id = best[1] if best else (orders[0].order_id if len(orders) == 1 else None)
     if best:
         line = best[2]
-        parts = [p.part_id for p in line.kit_parts if _tokens(p.name) & words]
+        # "Keeping the pot" names a part that stays with the customer: it is not being returned.
+        kept = _tokens(" ".join(re.findall(r"\bkeep(?:ing)?\s+(?:the\s+|my\s+)?([a-z][a-z -]{1,30})", low)))
+        parts = [p.part_id for p in line.kit_parts if (_tokens(p.name) & words) and not (_tokens(p.name) & kept)]
         if len(parts) == len(line.kit_parts):
             parts = []
         chosen_lines.append({"line_id": line.line_id, "part_ids": parts})
 
-    if re.search(r"wrong (item|size|colou?r|product)|not what i ordered|sent me the wrong", low):
+    # A wrong size, colour or fit is the customer's choice (changed_mind), not the shop's error.
+    if re.search(r"wrong (item|product|model|one)\b|not what i ordered|sent me (the )?(wrong|a different)|"
+                 r"received (the wrong|a different) (item|product|one)", low):
         reason = "wrong_item"
-    elif re.search(r"arrived (cracked|broken|damaged|smashed)|damaged (on|in) (arrival|transit|delivery)|"
-                   r"(cracked|broken|damaged) (on|when) (arrival|it arrived)|arrived in pieces", low):
+    elif re.search(r"arrived\b[^.!?]{0,40}\b(cracked|broken|damaged|smashed|dented|shattered|torn|bent|scratched)|"
+                   r"damaged (on|in) (arrival|transit|delivery)|arrived in pieces|"
+                   r"(cracked|broken|damaged|smashed|dented|shattered)[^.!?]{0,30}\b(on arrival|out of the box|"
+                   r"when (it|they) arrived)", low):
         reason = "damaged_on_arrival"
     elif re.search(r"defect|broke|stopped working|doesn'?t work|leak|fault|faulty|ripped|tore|seam|failed|"
-                   r"flared up|malfunction", low):
+                   r"flared up|malfunction|split|crack|came apart|fell apart|delaminat|frayed|peel|"
+                   r"\bholes?\b|worn through", low):
         reason = "defective"
     else:
         reason = "changed_mind"
