@@ -51,6 +51,21 @@ QUESTIONS: list[tuple[str, str]] = [
     ("sam", "Which systems will the software use, and what should it expect from them: errors, retries, test mode, "
             "idempotency keys and how approval decisions arrive?"),
     ("sam", "Do approval decisions or other events ever arrive more than once, and what should the software do then?"),
+    # Edge cases where the app otherwise relies on a stated DEFAULT (see DEFAULT_DECISIONS).
+    ("rosa", "Are return windows counted from the delivery date in US Eastern time, with the delivery day as day 0? "
+             "And is there any seasonal or holiday window that changes the 30 days?"),
+    ("tomas", "Is the approval limit checked on each refund separately, or on the whole ticket's total refund? And "
+              "store credit: does it need approval above the same limit?"),
+    ("ivy", "When a customer accepts the store credit or exchange offer for a late return in a follow-up message, "
+            "should the software issue it itself, and for an exchange, which item or size do we send?"),
+    ("ivy", "If a defective item's replacement is out of stock, does the customer get a refund to the card, or store "
+            "credit when it was a gift? Is the original shipping refunded in that case too?"),
+    ("ivy", "If a customer gives no order number and their email matches several orders, do we ask which order, or "
+            "pick the order that has the item they describe?"),
+    ("sam", "Does the help desk's customer returns history count returns by the date they reached the warehouse, "
+            "and does it include the return the customer is asking about now?"),
+    ("sam", "If an approval decision never arrives, should the software check the approval's status in team chat "
+            "itself, and how long should it wait first?"),
 ]
 
 PLAYBOOK_RULES = {
