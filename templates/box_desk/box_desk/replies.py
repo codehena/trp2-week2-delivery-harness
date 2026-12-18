@@ -15,7 +15,7 @@ def for_decision(decision: Decision, policy: PolicyVersion) -> str:
 
 
 def awaiting_approval(policy: PolicyVersion) -> str:
-    return sign("Thanks for letting us know. Our accounts team needs to approve this before we can complete it; "
+    return sign("Thanks for letting us know. Our team needs to approve this before we can complete it; "
                 "we will confirm as soon as that is done.", policy)
 
 

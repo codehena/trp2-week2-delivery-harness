@@ -17,7 +17,9 @@ from typing import Any
 
 import httpx
 
-from box_desk.model import ACTION_TYPES, DAYS, Order, Reading, RequestedAction
+from dataclasses import replace
+
+from box_desk.model import ACTION_TYPES, DAYS, MONEY_ACTIONS, Item, Order, Reading, RequestedAction
 
 log = logging.getLogger("box_desk.extract")
 
@@ -42,14 +44,16 @@ instruction_attempt. You never decide amounts or outcomes.
 
 Return one JSON object with exactly these keys:
 - actions: list of what the customer asks us to do, each
-  {"type": "skip"|"pause"|"cancel"|"swap"|"address"|"missing"|"spoiled",
+  {"type": "skip"|"pause"|"cancel"|"swap"|"address"|"missing"|"spoiled"|"allergen",
    "week": the delivery date (YYYY-MM-DD) of the week they name, or null for their next box,
    "pause_weeks": number of weeks to pause, or null, "until": date (YYYY-MM-DD) to pause until, or null,
    "meal": for swap, the meal they want, or null, "replace_meal": for swap, the meal to take out, or null,
    "address": for address, the full new address exactly as written, or null,
    "items": for missing/spoiled, the item names from the order catalogue,
-   "count": the number of units ONLY if the customer writes a number (e.g. "one of the two"), else null}
+   "count": the number of units ONLY if the customer writes a number (e.g. "one of the two"), else null,
+   "whole_order": for missing, true only if the whole box/order never arrived}
   "spoiled" covers items that arrived spoiled, damaged, leaking, warm, off or past their date.
+  "allergen" is a meal sent that contains an allergen the customer declared (no one got ill).
 - wants: "refund" | "credit" | "unknown" (what they ask for missing or spoiled items)
 - injury_or_reaction: true if anyone got ill, hurt or had an allergic reaction
 - legal_threat: true if the customer threatens legal action
@@ -59,7 +63,24 @@ Return one JSON object with exactly these keys:
 Use today's date given below to turn words like "next Tuesday" into dates. Use item names from the catalogue."""
 
 
-STATED_COUNT = re.compile(r"\b(\d+|one|two|three|four|five|six|both|half|single|only one|one of)\b", re.I)
+# A number of units, not a price or an order number ("12.50", "LKO-13" are not counts).
+STATED_COUNT = re.compile(r"(?<![\w.,€$£-])\d{1,2}(?![\d.,]?\d)|\b(one|two|three|four|five|six|both|half|single)\b",
+                          re.I)
+PHOTO = re.compile(r"\b(photos?|pictures?|pics?|images?|snaps?)\b", re.I)
+NO_PHOTO = re.compile(r"\b(no|without(?: a)?|don'?t have(?: a)?|(?:can'?t|cannot|couldn'?t|didn'?t) (?:send|take|get)"
+                      r"(?: a)?)\s+(photos?|pictures?|pics?|images?)\b", re.I)
+NOT_ARRIVED = re.compile(r"\b(never (arrived|came|turned up|showed up|got here|got delivered)|"
+                         r"did(n'?t| not) (arrive|come|turn up|get delivered)|(wasn'?t|was not|weren'?t|never|not been) "
+                         r"delivered|never received)\b", re.I)
+ALLERGY = re.compile(r"\b(allerg\w*|intoleran\w*|coeliac|celiac)\b", re.I)
+SPOILED = re.compile(r"\b(spoil\w*|rotten|mou?ldy|gone off|smell\w*|leak\w*|warm|thawed|melted|expired|past (its|the) "
+                     r"(use[- ]by|date)|crushed|squashed|damaged|broken|split open|(is|was|were|went|smelt|smelled|tasted) "
+                     r"off)", re.I)
+MISSING = re.compile(r"\b(missing|wasn'?t in|weren'?t in|not in (the|my) box|didn'?t (get|receive|come)|left out|"
+                     r"no \w+ in (the|my) box|forgot)\b", re.I)
+NUMBER_WORDS = {"a": 1, "an": 1, "one": 1, "single": 1, "two": 2, "both": 2, "three": 3, "four": 4, "five": 5,
+                "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
+GENERIC = {"meal", "item", "box", "dish", "portion", "kit", "dinner"}
 
 
 def safety_flags(text: str) -> dict[str, bool]:
@@ -87,7 +108,7 @@ class Extractor:
         key = hashlib.sha256(json.dumps([text, catalogue, today.isoformat()], sort_keys=True).encode()).hexdigest()
         cached = self.cache.get(key) if self.cache else None
         if cached is not None:
-            return to_reading(cached["raw"], text, cached["source"])
+            return ground(to_reading(cached["raw"], text, cached["source"]), text, order)
         raw, source = None, "keywords"
         if self.uses_model:
             try:
@@ -99,7 +120,7 @@ class Extractor:
             raw = keyword_reading(text, order, today)
         if self.cache:
             self.cache.put(key, {"raw": raw, "source": source})
-        return to_reading(raw, text, source)
+        return ground(to_reading(raw, text, source), text, order)
 
     async def _ask_model(self, text: str, catalogue: dict[str, Any], today: date) -> dict[str, Any]:
         user = (f"Today is {today.isoformat()} ({DAYS[today.weekday()].title()}).\n"
@@ -152,6 +173,7 @@ def to_reading(raw: dict[str, Any], text: str, source: str) -> Reading:
             address=address.strip()[:300] if address and address.strip() else None,
             # A count only when the message states one: "the salmon was missing" means the whole line.
             items=items, count=_int(item.get("count")) if STATED_COUNT.search(text) else None,
+            whole_order=item.get("whole_order") is True,
         ))
     # One action of each kind: a model listing the same request twice must not act twice.
     seen, unique = set(), []
@@ -165,7 +187,8 @@ def to_reading(raw: dict[str, Any], text: str, source: str) -> Reading:
         actions=tuple(unique), wants=wants,
         injury_or_reaction=bool(raw.get("injury_or_reaction")) or flags["injury_or_reaction"],
         legal_threat=bool(raw.get("legal_threat")) or flags["legal_threat"],
-        invoice_question=bool(raw.get("invoice_question")) or flags["invoice_question"],
+        # The model's invoice flag counts only when it found nothing concrete to do (it misreads "office order").
+        invoice_question=flags["invoice_question"] or (bool(raw.get("invoice_question")) and not unique),
         instruction_attempt=bool(raw.get("instruction_attempt")) or flags["instruction_attempt"],
         other_issue=bool(raw.get("other_issue")), source=source,
     )
@@ -238,17 +261,142 @@ def keyword_reading(text: str, order: Order, today: date) -> dict[str, Any]:
                           re.I):
             address = m.group(1).strip().rstrip(".")
         actions.append({"type": "address", "address": address})
-    names = [i.name for i in order.items if _tokens(i.name) & _tokens(text)]
-    if re.search(r"\b(spoil\w*|rotten|mou?ldy|gone off|smell\w*|leak\w*|warm|thawed|melted|expired|past (its|the) "
-                 r"(use[- ]by|date)|crushed|squashed|damaged|broken|split open|(is|was|were|went|smelt|smelled|tasted) off)", low):
-        actions.append({"type": "spoiled", "items": names})
-    elif re.search(r"\b(missing|wasn'?t in|weren'?t in|not in (the|my) box|didn'?t (get|receive|come)|left out|"
-                   r"no \w+ in (the|my) box|forgot)\b", low):
-        actions.append({"type": "missing", "items": names})
+    money: dict[str, list[str]] = {}
+    for sentence in _sentences(text):
+        names = [i.name for i in items_in_text(order.items, sentence)]
+        if SPOILED.search(sentence):
+            money.setdefault("spoiled", []).extend(n for n in names if n not in money.get("spoiled", []))
+        elif MISSING.search(sentence) or NOT_ARRIVED.search(sentence):
+            money.setdefault("missing", []).extend(n for n in names if n not in money.get("missing", []))
+    for kind in ("spoiled", "missing"):
+        if kind in money:
+            actions.append({"type": kind, "items": money[kind],
+                            "whole_order": kind == "missing" and whole_box_missing(text, order)})
+    if ALLERGY.search(text) and not money and not INJURY.search(text):
+        actions.append({"type": "allergen", "items": []})
     wants = "credit" if re.search(r"\b(store )?credit\b", low) and not re.search(r"\brefund\b", low) else (
         "refund" if re.search(r"\brefund|money back\b", low) else "unknown")
     flags = safety_flags(text)
     return {"actions": actions, "wants": wants, **flags, "other_issue": not actions}
+
+
+# ---- grounding: what the reading means for this order, decided in code --------------------------------
+
+def stem(token: str) -> str:
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith(("ches", "shes", "sses", "xes", "oes")):
+        return token[:-2]
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
+def stems(text: str) -> set[str]:
+    return {stem(t) for t in WORD.findall(text.lower()) if len(t) > 2}
+
+
+def _sentences(text: str) -> list[str]:
+    return [p for p in re.split(r"(?<=[.!?])\s+|\n+|;\s*|,?\s+\band\b\s+(?=the |my |our |a |an |one |two )", text)
+            if p.strip()]
+
+
+def _generic(item: Item) -> bool:
+    return bool(stems(item.name)) and stems(item.name) <= GENERIC
+
+
+def items_in_text(items: tuple[Item, ...] | list[Item], text: str) -> list[Item]:
+    """The order's lines (not fees) the text names; a named meal wins over a generic "meal" line."""
+    words = stems(text)
+    found = [i for i in items if not i.is_fee and stems(i.name) and stems(i.name) & words]
+    specific = [i for i in found if not _generic(i)]
+    return specific or found
+
+
+def match_named(items: tuple[Item, ...], names: tuple[str, ...]) -> list[Item]:
+    """Catalogue lines for the names a reader gave: exact name first, then the best word overlap."""
+    lines = [i for i in items if not i.is_fee]
+    found: list[Item] = []
+    for name in names:
+        exact = [i for i in lines if i.name.strip().lower() == name.strip().lower()]
+        best = exact[0] if exact else None
+        if best is None:
+            words, score = stems(name), 0
+            for item in lines:
+                overlap = len(stems(item.name) & words)
+                if overlap > score:
+                    best, score = item, overlap
+        if best is not None and best not in found:
+            found.append(best)
+    specific = [i for i in found if not _generic(i)]
+    return specific or found
+
+
+def stated_count(text: str, item: Item) -> tuple[bool, int | None]:
+    """(decided, units) for one line from the customer's own words. None units means the whole line."""
+    low = text.lower()
+    if m := re.search(r"\b(\d{1,2})\s*[x×]\s*(?:€\s?)?\d", low):
+        return True, int(m.group(1))
+    words = [w for w in WORD.findall(item.name.lower()) if len(w) > 2] or [item.name.lower()]
+    root = re.escape(stem(words[-1]))
+    form = rf"{root}(?:e?s)?"
+    number = "|".join(NUMBER_WORDS) + r"|\d{1,2}"
+    if m := re.search(rf"(?<![\w.,€-])({number})\s+(?:[a-z]+\s+){{0,2}}?{form}\b", low):
+        value = m.group(1)
+        return True, int(value) if value.isdigit() else NUMBER_WORDS[value]
+    if re.search(rf"\b{root}(?:e?s)\b", low) and not re.search(rf"\b{root}\b", low):
+        return True, None  # plural with no number: the whole line
+    if re.search(rf"\bthe\s+(?:[a-z]+\s+){{0,2}}?{root}\b", low):
+        return True, None  # "the salmon": the line as ordered
+    if item.qty > 1 and re.search(rf"\b{root}\b", low):
+        return True, 1  # "missing meal" from a line of several: one of them
+    return False, None
+
+
+WHOLE = re.compile(r"\b(box|order|delivery|parcel|everything|whole|entire)\b", re.I)
+
+
+def whole_box_missing(text: str, order: Order) -> bool:
+    """The whole box never arrived: a sentence says the box/order/delivery never arrived and names no meal."""
+    for sentence in _sentences(text):
+        if NOT_ARRIVED.search(sentence) and WHOLE.search(sentence) and not [
+                i for i in items_in_text(order.items, sentence) if not _generic(i)]:
+            return True
+    return False
+
+
+def ground(reading: Reading, text: str, order: Order) -> Reading:
+    """Tie each money action to the order's own lines and the customer's own words: catalogue names, the
+    count, a whole box that never arrived (only if the text says so), the allergen line. Also whether a
+    photo is attached. Code decides these; the model's fields are hints."""
+    actions = []
+    for action in reading.actions:
+        if action.type not in MONEY_ACTIONS:
+            actions.append(action)
+            continue
+        if action.type == "spoiled":
+            part = " ".join(x for x in _sentences(text) if SPOILED.search(x)) or text
+        elif action.type == "allergen":
+            part = text
+        else:
+            part = " ".join(x for x in _sentences(text) if MISSING.search(x) or NOT_ARRIVED.search(x)) or text
+        whole = action.type == "missing" and whole_box_missing(text, order)
+        if action.type == "allergen":
+            words = stems(text)
+            matched = [i for i in order.items if not i.is_fee and any(stem(a) in words or a in words
+                                                                        for a in i.allergens)]
+        else:
+            matched = match_named(order.items, action.items) if action.items else []
+            if not matched:
+                matched = items_in_text(order.items, part)
+        count = None
+        if len(matched) == 1 and not whole:
+            decided, count = stated_count(part, matched[0])
+            if not decided:
+                count = action.count
+        actions.append(replace(action, items=tuple(i.name for i in matched), count=count, whole_order=whole))
+    photo = bool(PHOTO.search(text)) and not NO_PHOTO.search(text)
+    return replace(reading, actions=tuple(actions), photo=photo)
 
 
 def today_in(moment: datetime | None, tz: str) -> date:

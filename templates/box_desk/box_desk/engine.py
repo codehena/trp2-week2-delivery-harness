@@ -50,18 +50,21 @@ def _slug(*parts: str) -> str:
 
 
 def match_items(order: Order, names: tuple[str, ...]) -> list[Item]:
-    """The order's items the customer named (best word overlap per name). With one item on the order and
-    no name given, that item."""
+    """The order's lines (never fees) the customer named: the exact catalogue name, else the best word
+    overlap. With one non-fee line on the order and no name given, that line."""
+    lines = [i for i in order.items if not i.is_fee]
     if not names:
-        return list(order.items) if len(order.items) == 1 else []
+        return lines if len(lines) == 1 else []
     found: list[Item] = []
     for name in names:
-        words = _tokens(name)
-        best, score = None, 0
-        for item in order.items:
-            overlap = len(_tokens(item.name) & words)
-            if overlap > score:
-                best, score = item, overlap
+        exact = [i for i in lines if i.name.strip().lower() == name.strip().lower()]
+        best = exact[0] if exact else None
+        if best is None:
+            words, score = _tokens(name), 0
+            for item in lines:
+                overlap = len(_tokens(item.name) & words)
+                if overlap > score:
+                    best, score = item, overlap
         if best is not None and best not in found:
             found.append(best)
     return found
@@ -273,9 +276,21 @@ def decide(
 
         elif kind in MONEY_ACTIONS:
             rules.add("B7")
-            items = match_items(order, action.items)
+            if kind == "allergen":
+                rules.add("B5")
+            if action.whole_order:
+                items = list(order.items)  # the whole box never arrived: every line, fees included
+            else:
+                items = match_items(order, action.items)
             if not items:
-                return handoff(policy, [f"{kind} items not matched to the order's items"])
+                what = "a meal with a declared allergen" if kind == "allergen" else f"{kind} items"
+                return handoff(policy, [f"{what} not matched to the order's items"])
+            names = ", ".join(i.name for i in items)
+            if kind == "spoiled" and policy.spoiled_photo_required and not reading.photo:
+                asks += 1
+                lines.append(f"We're sorry about the spoiled {names}. Could you reply with a photo of it? As soon as "
+                             "we have it we'll put this right.")
+                continue
             amount = 0
             for item in items:
                 if action.count and item.qty > 1 and len(items) == 1:
@@ -293,23 +308,36 @@ def decide(
                 continue
             if amount > left:
                 amount = left
-            names = ", ".join(i.name for i in items)
-            exceptions.append(f"{kind}: {names} (order {order.order_id})")
+            label = "the whole order (never arrived)" if action.whole_order else names
+            exceptions.append(f"{kind}: {label} (order {order.order_id})")
             op = "credit" if remedy == "credit" else "refund"
-            steps.append(Step(op, f"{op}:{order.order_id}:{kind}:{_slug(*sorted(i.name for i in items))}",
+            steps.append(Step(op, f"{op}:{order.order_id}:{kind}:"
+                                  f"{'whole' if action.whole_order else _slug(*sorted(i.name for i in items))}",
                               {"order_id": order.order_id, "amount": amount,
-                               "reason": f"{kind} items: {names}"[:200]},
+                               "reason": f"{kind} items: {label}"[:200]},
                               ("B7",), money_cents=amount, label=f"{op} {fmt(amount, sym)}"))
-            word = "missing" if kind == "missing" else "spoiled"
-            if op == "credit":
-                lines.append(f"We're sorry about the {word} {names}. We've added {fmt(amount, sym)} store credit "
-                             "to your account.")
+            if action.whole_order:
+                what = "Sorry your box never arrived."
+            elif kind == "allergen":
+                what = f"We're sorry your box had {names}, which contains an allergen you told us about."
             else:
-                lines.append(f"We're sorry about the {word} {names}. We've refunded {fmt(amount, sym)} to the card "
-                             "you paid with; it can take a few days to show.")
+                what = f"We're sorry about the {'missing' if kind == 'missing' else 'spoiled'} {names}."
+            if op == "credit":
+                cash = " Store credit can't be paid out as cash." if reading.wants == "refund" else ""
+                lines.append(f"{what} We've added {fmt(amount, sym)} store credit to your account.{cash}")
+            else:
+                lines.append(f"{what} We've refunded {fmt(amount, sym)} to the card you paid with; it can take a "
+                             "few days to show.")
 
     money_total = sum(s.money_cents for s in steps)
-    needs_approval = money_total > policy.approval_limit_cents
+    channels: list[str] = []
+    gate_all = False
+    if steps and order.office and policy.office_handling == "approval":
+        channels.append(policy.office_channel)  # office orders: any refund or change waits for the office team
+        gate_all = True
+    if money_total > policy.approval_limit_cents:
+        channels.append(policy.approval_channel)
+    needs_approval = bool(channels)
     if needs_approval:
         rules.add("B8")
     if steps:
@@ -320,8 +348,9 @@ def decide(
         kind = "decline"
     return Decision(
         kind=kind, rules=_sorted_rules(rules), policy_version=policy.version, steps=tuple(steps),
-        lines=tuple(lines), needs_approval=needs_approval, approval_amount_cents=money_total if needs_approval else 0,
+        lines=tuple(lines), needs_approval=needs_approval,
+        approval_amount_cents=money_total if needs_approval else 0,
         status="pending" if asks else "solved",
         reason="; ".join(s.label for s in steps) or "; ".join(lines)[:200],
-        exceptions=tuple(exceptions),
+        exceptions=tuple(exceptions), approval_channels=tuple(dict.fromkeys(channels)), gate_all=gate_all,
     )

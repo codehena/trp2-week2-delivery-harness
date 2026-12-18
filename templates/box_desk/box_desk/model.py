@@ -13,10 +13,11 @@ from datetime import date, datetime, time, timedelta, timezone, tzinfo
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-ActionType = Literal["skip", "pause", "cancel", "swap", "address", "missing", "spoiled"]
-ACTION_TYPES = ("skip", "pause", "cancel", "swap", "address", "missing", "spoiled")
+ActionType = Literal["skip", "pause", "cancel", "swap", "address", "missing", "spoiled", "allergen"]
+ACTION_TYPES = ("skip", "pause", "cancel", "swap", "address", "missing", "spoiled", "allergen")
 SUBSCRIPTION_ACTIONS = {"skip", "pause", "cancel", "swap"}
-MONEY_ACTIONS = {"missing", "spoiled"}
+# allergen: a meal was sent containing an allergen the customer declared (refunded like a missing meal).
+MONEY_ACTIONS = {"missing", "spoiled", "allergen"}
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 
@@ -26,6 +27,11 @@ class Item:
     price_cents: int  # the line's total paid
     qty: int = 1
     allergens: tuple[str, ...] = ()
+    kind: str = ""  # meal | extra | fee ... as the world labels the line
+
+    @property
+    def is_fee(self) -> bool:
+        return self.kind in ("fee", "delivery", "shipping", "charge", "surcharge")
 
     @property
     def unit_cents(self) -> int:
@@ -103,7 +109,8 @@ class RequestedAction:
     replace_meal: str | None = None  # swap: the meal they want out
     address: str | None = None
     items: tuple[str, ...] = ()  # missing / spoiled: item names as the customer wrote them
-    count: int | None = None
+    count: int | None = None  # units of a single line; None = the whole line
+    whole_order: bool = False  # missing: the whole box never arrived (checked against the text)
 
 
 @dataclass(frozen=True)
@@ -115,6 +122,7 @@ class Reading:
     invoice_question: bool = False
     instruction_attempt: bool = False
     other_issue: bool = False
+    photo: bool = False  # the customer says a photo is attached (read from the text by code)
     source: str = "keywords"
 
 
@@ -145,6 +153,8 @@ class Decision:
     merge_into: str | None = None
     handoff_channel: str | None = None
     exceptions: tuple[str, ...] = ()  # things the packing report should mention
+    approval_channels: tuple[str, ...] = ()  # approvals needed, in order, before the gated steps run
+    gate_all: bool = False  # True: every step (not only money) waits for the approvals (office orders)
 
 
 # ---- time -----------------------------------------------------------------------------------------

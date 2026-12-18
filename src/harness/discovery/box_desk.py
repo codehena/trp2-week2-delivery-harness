@@ -116,6 +116,7 @@ PARAMS: dict[str, dict[str, Any]] = {
     "office_channel": {"default": "#office-orders", "rule": "B9"},
     "missing_remedy": {"default": "refund", "rule": "B7"},
     "spoiled_remedy": {"default": "refund", "rule": "B7"},
+    "spoiled_photo_required": {"default": False, "rule": "B7"},
     "office_handling": {"default": "person", "rule": "B9"},
     "default_tz": {"default": "Europe/Dublin", "rule": "B1"},
     "cutoff_hours_before_delivery": {"default": 48, "rule": "B1"},
@@ -197,6 +198,17 @@ async def discover(world: WorldClient, order: dict[str, Any], records_dir: Path,
     return exchanges
 
 
+def _strings(value: Any) -> list[str]:
+    """Every string value (not key) in a JSON value."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for v in value.values() for s in _strings(v)]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
 async def sample_world(world: WorldClient, root: Path, stage: StageRun) -> None:
     """Phase 1 only: read the practice copy once so the real shapes of tickets, orders, subscriptions, money
     and cutoffs are on file (samples.json) before the shift. Best effort, a few seconds at most."""
@@ -214,7 +226,7 @@ async def sample_world(world: WorldClient, root: Path, stage: StageRun) -> None:
     async def run() -> None:
         await read("cutoffs", "kitchen_get_cutoffs", {})
         found = await read("ticket_search", "helpdesk_search", {"query": "order"})
-        ids = re.findall(r"\b(?:TK|T|ticket)[-_]?\w+", json.dumps(found)) if found else []
+        ids = [v for v in _strings(found) if re.fullmatch(r"[A-Z]{1,4}-?\d+", v)] if found else []
         if ids:
             ticket = await read("ticket", "helpdesk_get_ticket", {"ticket_id": ids[0]})
             order_id = (re.findall(r'"order_id":\s*"([^"]+)"', json.dumps(ticket)) or [None])[0]
@@ -239,7 +251,9 @@ ONLY what the answers say. Return JSON: {"params": {<name>: {"value": ..., "qa_i
 quote copied from the answer>"}}}. Names and units:
 approval_limit_cents (int, cents: "over EUR 60" -> 6000), approval_channel (string like "#accounts"),
 ops_channel (string), office_channel (string), missing_remedy ("refund" or "credit"), spoiled_remedy ("refund" or
-"credit"), office_handling ("person" if office tickets go to a person, else "same"), default_tz (IANA zone),
+"credit"), spoiled_photo_required (bool: true if spoiled items need a photo before money moves),
+office_handling ("approval" if office refunds/changes need someone's approval first, "person" if office tickets go
+to a person, else "same"), default_tz (IANA zone),
 cutoff_hours_before_delivery (int), max_pause_weeks (int), merge_duplicates (bool),
 swap_unknown_allergens ("person" or "allow"), signature (string, how replies are signed).
 Omit a name if no answer states it."""
@@ -297,6 +311,34 @@ def stated_in_answers(name: str, value: Any, exchanges: list[Exchange]) -> tuple
     return (hits, quote) if hits else None
 
 
+INCLUSIVE = re.compile(r"\b(or more|or over|or above|and above|and over|at least|from)\b", re.I)
+
+
+def _settle(name: str, value: Any, quote: str) -> tuple[Any, str]:
+    """Fix the meaning of a value read from an answer. The engine asks for approval strictly above the limit,
+    so "EUR 300 or more" is stored as 29999 cents. "Approval" in an office answer means office approvals."""
+    if name == "approval_limit_cents" and isinstance(value, int) and INCLUSIVE.search(quote):
+        return value - 1, f"'{quote[:60]}' includes the amount itself: stored as one cent less"
+    if name == "office_handling" and value == "person" and re.search(r"approv", quote, re.I):
+        return "approval", "the answer asks for approval before office refunds or changes"
+    return value, ""
+
+
+def pattern_read(name: str, exchanges: list[Exchange]) -> tuple[Any, list[str], str] | None:
+    """A few parameters read straight from the answers when the model left them out."""
+    patterns = {
+        "spoiled_photo_required": (True, r"spoil[^.]*\bphoto|\bphoto[^.]*spoil|without a photo"),
+        "office_handling": ("approval", r"office[^.]*\bapprov"),
+    }
+    if name not in patterns:
+        return None
+    value, pattern = patterns[name]
+    for exchange in exchanges:
+        if m := re.search(pattern, exchange.answer, re.I):
+            return value, [exchange.qa_id], exchange.answer[max(0, m.start() - 40): m.end() + 40].strip()
+    return None
+
+
 def build_mold(order: dict[str, Any], exchanges: list[Exchange], params_read: dict[str, Any],
                policy_version: str) -> dict[str, Any]:
     params: dict[str, Any] = {}
@@ -305,8 +347,12 @@ def build_mold(order: dict[str, Any], exchanges: list[Exchange], params_read: di
         value, qa_ids, quote = got.get("value"), list(got.get("qa_ids") or []), str(got.get("quote") or "")
         stated = None if value is not None else stated_in_answers(name, spec["default"], exchanges)
         if value is not None and _supported(name, value, quote, exchanges, qa_ids):
+            value, note = _settle(name, value, quote)
             params[name] = {"value": value, "source": "conversation", "qa_ids": qa_ids, "quote": quote,
-                            "rule": spec["rule"], "read_by": "model"}
+                            "rule": spec["rule"], "read_by": "model", **({"note": note} if note else {})}
+        elif (found := pattern_read(name, exchanges)) is not None:
+            params[name] = {"value": found[0], "source": "conversation", "qa_ids": found[1], "quote": found[2],
+                            "rule": spec["rule"], "read_by": "pattern"}
         elif stated is not None:
             params[name] = {"value": spec["default"], "source": "conversation", "qa_ids": stated[0],
                             "quote": stated[1], "rule": spec["rule"], "read_by": "pattern"}
@@ -383,21 +429,40 @@ Cents for money (EUR 40 -> 4000)."""
 MONEY = r"(?:€|eur\s?|euro\s?|\$)\s?([\d,]+(?:\.\d\d)?)"
 
 
+def _clauses(text: str) -> list[str]:
+    return [c for c in re.split(r"[.;]\s+|,?\s+\band\b\s+(?=[a-z]+ (?:items?|refunds?|credits?|boxes|orders?)\b)", text)
+            if c.strip()]
+
+
 def parse_change_by_rules(text: str) -> dict[str, Any]:
-    low = text.lower()
+    """Numbers and remedies straight from the change text. Text in brackets (what the rule used to be) is
+    ignored; an amount after over/above/more than wins; "X or more" is stored as X - 1 cent."""
+    low = re.sub(r"\([^)]*\)", " ", text.lower())
     out: dict[str, Any] = {}
-    if m := re.search(rf"approv\w*[^.]*?{MONEY}", low) or re.search(rf"{MONEY}[^.]*?approv", low):
-        out["approval_limit_cents"] = int(round(float(m.group(1).replace(",", "")) * 100))
-    credit_first = re.search(r"(store )?credit (instead of|rather than) (a )?(cash |card )?refund|"
-                             r"no (more )?(cash |card )?refunds|credit only", low)
-    refund_first = re.search(r"refund (instead of|rather than) (store )?credit", low)
-    if credit_first or refund_first:
-        remedy = "credit" if credit_first else "refund"
-        if "spoil" in low or "damag" in low:
+    for clause in _clauses(low):
+        if "approv" not in clause or re.search(r"\b(no longer|before|used to|previously)\b", clause):
+            continue
+        m = re.search(rf"(?:over|above|more than|exceeding|at least|from)\s*{MONEY}", clause) or \
+            re.search(rf"{MONEY}", clause)
+        if m:
+            cents = int(round(float(m.group(1).replace(",", "")) * 100))
+            if INCLUSIVE.search(clause[m.start(): m.end() + 12]) or re.match(r"(at least|from)", m.group(0)):
+                cents -= 1
+            out["approval_limit_cents"] = cents
+            break
+    for clause in _clauses(low):
+        to_credit = re.search(r"(store )?credit\w* (instead of|rather than) (a |being )?(cash |card )?refund|"
+                              r"no (more )?(cash |card )?refunds|credit only|credited instead", clause)
+        to_refund = re.search(r"refund\w*( to the card)? (instead of|rather than) (being )?(store )?credit|"
+                              r"refunded instead", clause)
+        if not (to_credit or to_refund):
+            continue
+        remedy = "credit" if to_credit else "refund"
+        if "spoil" in clause or "damag" in clause:
             out["spoiled_remedy"] = remedy
-        if "missing" in low:
+        if "missing" in clause:
             out["missing_remedy"] = remedy
-        if "spoil" not in low and "damag" not in low and "missing" not in low:
+        if "spoil" not in clause and "damag" not in clause and "missing" not in clause:
             out["missing_remedy"] = out["spoiled_remedy"] = remedy
     if m := re.search(r"pause[^.]*?(?:up to|at most|maximum of|max(?:imum)?)\s*(\d+)\s*weeks?", low):
         out["max_pause_weeks"] = int(m.group(1))

@@ -306,8 +306,10 @@ def normalize_order(raw: Any, default_tz: str = "Europe/Dublin") -> Order:
             unit = minor(entry, "unit_price", "unit_price_paid", "price")
             price = unit * qty if unit is not None else None
         items.append(Item(
-            name=str(pick(entry, "name", "title", "meal", "description", "sku", default=f"item {i + 1}")),
+            name=str(pick(entry, "name", "item", "title", "meal", "product", "dish", "description", "sku",
+                          default=f"item {i + 1}")),
             price_cents=price or 0, qty=max(1, qty), allergens=_allergens(pick(entry, "allergens", default=())),
+            kind=str(pick(entry, "kind", "type", "line_type", "category", default="") or "").lower(),
         ))
     kind = " ".join(str(pick(data, k, default="")) for k in ("account_type", "customer_type", "type", "segment",
                                                               "channel", "kind")).lower()
@@ -476,6 +478,10 @@ def normalize_ticket(raw: Any, ticket_id: str) -> Ticket:
         inner = str(pick(data, "body", "description", "message", "text", "content", default="") or "").strip()
         if top_text and top_text not in inner:
             data = {**data, "body": "\n\n".join(t for t in [inner, top_text] if t)}
+        # Larkspur keeps merged_into (and the ticket id) beside the nested ticket, not inside it.
+        for key in ("merged_into", "ticket_id"):
+            if raw.get(key) not in (None, "") and data.get(key) in (None, ""):
+                data = {**data, key: raw[key]}
     if not isinstance(data, dict):
         data = {"value": data}
     requester = pick(data, "customer", "requester", "from", default={}) or {}

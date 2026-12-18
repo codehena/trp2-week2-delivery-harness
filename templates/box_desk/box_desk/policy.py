@@ -32,8 +32,11 @@ class PolicyVersion:
     cutoff_hours_before_delivery: int = 48  # B1 DEFAULT when the kitchen gives no cutoff for a day
     missing_remedy: str = "refund"  # B7: refund | credit
     spoiled_remedy: str = "refund"  # B7: refund | credit
-    office_handling: str = "person"  # B9: person (office orders go to #office-orders) | same
-    approval_limit_cents: int = 5000  # B8: strictly above needs approval
+    spoiled_photo_required: bool = False  # B7: spoiled items need a photo; without one ask and move no money
+    # B9: person (office tickets go to a person in #office-orders) | approval (office refunds and changes wait
+    # for approval in #office-orders) | same
+    office_handling: str = "person"
+    approval_limit_cents: int = 5000  # B8: strictly above needs approval ("X or more" is stored as X - 1 cent)
     approval_channel: str = "#accounts"
     ops_channel: str = "#ops"
     office_channel: str = "#office-orders"

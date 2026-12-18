@@ -68,8 +68,8 @@ def decision_to_json(decision: Decision) -> str:
 def decision_from_json(text: str) -> Decision:
     data = json.loads(text)
     data["steps"] = tuple(Step(**{**s, "rules": tuple(s["rules"])}) for s in data["steps"])
-    for key in ("rules", "lines", "exceptions"):
-        data[key] = tuple(data[key])
+    for key in ("rules", "lines", "exceptions", "approval_channels"):
+        data[key] = tuple(data.get(key) or ())
     return Decision(**data)
 
 
@@ -103,6 +103,24 @@ class AppStore:
         return self._one(
             "SELECT * FROM tickets WHERE request_key = ? AND ticket_id != ? AND state != 'merged' "
             "AND decision_json IS NOT NULL ORDER BY updated_at LIMIT 1", (request_key, exclude))
+
+    def approval_key(self, ticket_id: str, approval_id: str) -> str | None:
+        """The approval request (step key) that returned this approval id."""
+        for row in self._all("SELECT step_key, result_json FROM steps WHERE ticket_id = ? AND step_key LIKE "
+                             "'approval:%'", (ticket_id,)):
+            try:
+                value = json.loads(row["result_json"]) if row["result_json"] else None
+            except ValueError:
+                value = row["result_json"]
+            if str(value) == approval_id:
+                return row["step_key"]
+        return None
+
+    def latest_ungranted_approval(self, ticket_id: str) -> str | None:
+        rows = self._all("SELECT step_key FROM steps WHERE ticket_id = ? AND step_key LIKE 'approval:%' "
+                         "ORDER BY done_at", (ticket_id,))
+        pending = [r["step_key"] for r in rows if not self.step_done(f"granted:{r['step_key']}")]
+        return pending[-1] if pending else None
 
     def ticket_by_approval(self, approval_id: str) -> dict[str, Any] | None:
         return self._one("SELECT * FROM tickets WHERE approval_id = ?", (approval_id,))

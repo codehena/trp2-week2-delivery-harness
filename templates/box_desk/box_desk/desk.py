@@ -333,34 +333,45 @@ class BoxDesk:
             self._record_exceptions(t, decision, context)
             return self._finish(t, "handled", f"not changed [{rules}]: {_short(decision.reason, 120)}")
 
-        # act: changes first; money waits for approval when it is above the limit (B8).
+        # act: changes first; money (and, for office orders, every step) waits for the approvals (B8, B9).
+        channels = decision.approval_channels or ((policy.approval_channel,) if decision.needs_approval else ())
+        gated = [st for st in decision.steps if st.op in MONEY_OPS or decision.gate_all] if channels else []
         for step in decision.steps:
-            if step.op in MONEY_OPS:
+            if step in gated or step.op in MONEY_OPS:
                 continue
-            await self._step(step.key, t, s.change, step.op, step.args, step.key)
-            self.store.record_change(step.key, step.week, step.op,
-                                     str(step.args.get("subscription_id") or step.args.get("order_id")), t, step.label)
-        money_steps = [step for step in decision.steps if step.op in MONEY_OPS]
-        if money_steps and decision.needs_approval and not approved:
-            key = f"approval:{context.get('order_id')}:" + hashlib.sha256(
-                "|".join(st.key for st in money_steps).encode()).hexdigest()[:10]
-            reason = _short(f"{' + '.join(st.label for st in money_steps)} on order {context.get('order_id')} "
-                            f"(ticket {t}) [{rules}], policy {policy.version}.", 480)
-            approval_id = await self._step(key, t, s.request_approval, policy.approval_channel,
-                                           decision.approval_amount_cents, reason, str(context.get("order_id") or t),
-                                           key)
-            # Recorded at once: the decision can arrive before anything else here is written.
-            self.store.save_ticket(t, state="awaiting_approval", approval_id=str(approval_id))
-            await self._say(t, replies.awaiting_approval(policy), "approval", "pending")
-            return self._finish(t, "deferred", f"approval requested for "
-                                f"{fmt(decision.approval_amount_cents, policy.currency_symbol)} [{rules}] "
-                                f"({policy.version})", state="awaiting_approval", approval_id=str(approval_id))
-        for step in money_steps:
-            await self._step(step.key, t, s.change, step.op, step.args, step.key)
-            self.store.record_change(step.key, None, step.op, str(step.args.get("order_id")), t, step.label)
+            await self._run_change(t, step)
+        if gated:
+            base = f"approval:{context.get('order_id')}:" + hashlib.sha256(
+                "|".join(st.key for st in gated).encode()).hexdigest()[:10]
+            for channel in channels:
+                key = f"{base}:{channel.lstrip('#')}"
+                if self.store.step_done(f"granted:{key}"):
+                    continue
+                reason = _short(f"{' + '.join(st.label for st in gated)} on order {context.get('order_id')} "
+                                f"(ticket {t}) [{rules}], policy {policy.version}.", 480)
+                approval_id = await self._step(key, t, s.request_approval, channel, decision.approval_amount_cents,
+                                               reason, str(context.get("order_id") or t), key)
+                # Recorded at once: the decision can arrive before anything else here is written.
+                self.store.save_ticket(t, state="awaiting_approval", approval_id=str(approval_id))
+                await self._say(t, replies.awaiting_approval(policy), "approval", "pending")
+                return self._finish(t, "deferred", f"approval requested in {channel} for "
+                                    f"{fmt(decision.approval_amount_cents, policy.currency_symbol)} [{rules}] "
+                                    f"({policy.version})", state="awaiting_approval", approval_id=str(approval_id))
+        for step in decision.steps:
+            if step in gated or step.op in MONEY_OPS:
+                if step.op in MONEY_OPS:
+                    await self._step(step.key, t, s.change, step.op, step.args, step.key)
+                    self.store.record_change(step.key, None, step.op, str(step.args.get("order_id")), t, step.label)
+                else:
+                    await self._run_change(t, step)
         self._record_exceptions(t, decision, context)
         await self._say(t, replies.for_decision(decision, policy), "done", decision.status)
         return self._finish(t, "handled", f"{decision.reason or 'done'} [{rules}] ({policy.version})")
+
+    async def _run_change(self, t: str, step: Any) -> None:
+        await self._step(step.key, t, self.services.change, step.op, step.args, step.key)
+        self.store.record_change(step.key, step.week, step.op,
+                                 str(step.args.get("subscription_id") or step.args.get("order_id")), t, step.label)
 
     def _record_exceptions(self, t: str, decision: Decision, context: dict[str, Any]) -> None:
         for i, text in enumerate(decision.exceptions):
@@ -399,6 +410,13 @@ class BoxDesk:
             approved = str(value).strip().lower() in APPROVED
             try:
                 if approved:
+                    key = self.store.approval_key(ticket_id, approval_id) if approval_id else None
+                    if key is None and row.get("approval_id"):
+                        key = self.store.approval_key(ticket_id, str(row["approval_id"]))
+                    if key is None:
+                        key = self.store.latest_ungranted_approval(ticket_id)
+                    if key:
+                        self.store.mark_step(f"granted:{key}", ticket_id, approval_id or True)
                     self.store.save_ticket(ticket_id, state="retrying_approved")
                     result = await self._execute(ticket_id, approved=True)
                     result = {**result, "summary": f"approved: {result['summary']}"}
