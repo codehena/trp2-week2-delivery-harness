@@ -2,8 +2,9 @@
 
 new_product:  probe -> discover -> mold -> implement -> evaluate -> deploy -> mark_build_complete
 change:       read change -> mold v(n+1) -> implement -> evaluate -> start green -> switch -> report_change_live
-Each stage is one ledger entry. M2 builds from the refund-desk template; M3 adds the builder agent,
-holdout checks and the GitHub App.
+Each stage is one ledger entry. The app is built from the template that fits the world's published tools
+(refund_desk for returns and refunds; box_desk for meal-box subscriptions), with that template's discovery
+playbook. The template name is kept in the mold, so change orders and restarts use the same one.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from typing import Any
 
 from harness.config import Settings
 from harness.deploy.supervisor import AppProcess, Supervisor
-from harness.discovery import refund_desk as playbook
+from harness.discovery import box_desk, refund_desk
 from harness.forge.local_git import ProductRepo
 from harness.ledger import Ledger
 from harness.llm import endpoint_for, model_for
@@ -30,7 +31,24 @@ from harness.world.client import WorldClient
 
 log = logging.getLogger("harness.pipeline")
 
-APP_MODULE = "refund_desk.server"
+PLAYBOOKS = {"refund_desk": refund_desk, "box_desk": box_desk}
+
+
+def choose_template(tool_names: list[str]) -> str:
+    """box_desk when the world runs subscriptions or a kitchen schedule; refund_desk otherwise."""
+    names = [n.lower() for n in tool_names]
+    if any(n.startswith("kitchen_") or "subscription" in n for n in names):
+        return "box_desk"
+    return "refund_desk"
+
+
+def template_of(mold: dict[str, Any] | None) -> str:
+    template = str((mold or {}).get("template") or "refund_desk")
+    return template if template in PLAYBOOKS else "refund_desk"
+
+
+def app_module(template: str) -> str:
+    return f"{template}.server"
 
 
 class OrderPipeline:
@@ -104,18 +122,20 @@ class OrderPipeline:
         self, order: dict[str, Any], repo: ProductRepo, mold: dict[str, Any], version: str, message: str
     ) -> tuple[str, Path]:
         pid, oid, run_id = order["product_id"], order["order_id"], order.get("run_id")
+        name = template_of(mold)
         with self.ledger.stage("implement", pid, oid, run_id, harness="template-copy") as stage:
             await repo.init()
-            template = self.settings.templates_dir / "refund_desk"
-            repo.copy_tree(template / "refund_desk", "refund_desk")
+            template = self.settings.templates_dir / name
+            repo.copy_tree(template / name, name)
             repo.copy_tree(template / "tests", "tests")
             repo.write("pytest.ini", (template / "pytest.ini").read_text(encoding="utf-8"))
-            repo.write("mold/mold.json", json.dumps(mold, indent=2) + "\n")
-            repo.write("mold/policy.json", json.dumps(playbook.policy_book_json(mold), indent=2) + "\n")
+            repo.write("mold/mold.json", json.dumps(mold, indent=2, ensure_ascii=False) + "\n")
+            repo.write("mold/policy.json", json.dumps(PLAYBOOKS[name].policy_book_json(mold), indent=2,
+                                                      ensure_ascii=False) + "\n")
             repo.write("README.md", _product_readme(mold, version))
             sha = await repo.commit(f"{message}\n\nRun: {run_id}\nOrder: {oid}\nStage-Run: {stage.id}\nVersion: {version}")
             stage.commit = sha
-            stage.detail["version"] = version
+            stage.detail.update({"version": version, "template": name})
         release_dir = await repo.export(version, sha)
         return sha, release_dir
 
@@ -144,7 +164,7 @@ class OrderPipeline:
 
     async def _check_policy(self, release_dir: Path) -> tuple[bool, str]:
         env = {**os.environ, "PYTHONPATH": str(release_dir)}
-        script = ("from pathlib import Path; from refund_desk.policy import PolicyBook; "
+        script = (f"from pathlib import Path; from {release_template(release_dir)}.policy import PolicyBook; "
                   "b = PolicyBook.load(Path('mold/policy.json')); print(f'policy loads: {len(b.versions)} versions')")
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-c", script, cwd=str(release_dir), env=env,
@@ -161,7 +181,8 @@ class OrderPipeline:
         (A change order can arrive seconds before the shift ends, so the two waits overlap.)"""
         pid = order["product_id"]
         start = asyncio.create_task(
-            self.supervisor.start(pid, version, release_dir, self._app_env(pid, order), APP_MODULE)
+            self.supervisor.start(pid, version, release_dir, self._app_env(pid, order),
+                                  app_module(release_template(release_dir)))
         )
         try:
             await self._gate(order, version, sha, release_dir)
@@ -214,7 +235,11 @@ class OrderPipeline:
             view = await factory.call("view", {})
             (root / "world_tools.json").write_text(json.dumps(tools, indent=2), encoding="utf-8")
             (root / "view.json").write_text(json.dumps(view, indent=2, default=str), encoding="utf-8")
-            stage.detail["tools"] = len(tools)
+            template = choose_template([t["name"] for t in tools])
+            playbook = PLAYBOOKS[template]
+            stage.detail.update({"tools": len(tools), "template": template})
+            if template == "box_desk":
+                await box_desk.sample_world(factory, root, stage)
 
         self._status(oid, "discovering", "discover", "asking the client's people")
         with self.ledger.stage("discover", pid, oid, run_id) as stage:
@@ -223,13 +248,14 @@ class OrderPipeline:
         with self.ledger.stage("mold", pid, oid, run_id) as stage:
             params = await playbook.read_params(exchanges, endpoint, stage)
             mold = playbook.build_mold(order, exchanges, params, "policy-v1")
+            mold["template"] = template
             defaults = [n for n, p in mold["policy"]["versions"][0]["params"].items() if p["source"] == "DEFAULT"]
             stage.detail.update({"defaults": defaults, "from_conversation": len(mold["policy"]["versions"][0]["params"]) - len(defaults)})
 
         self._status(oid, "building", "implement", "building v1 from the mold")
         repo = ProductRepo(root)
         version = "1.0.0"
-        sha, release_dir = await self._build_release(order, repo, mold, version, f"Build refund desk {version} from mold v1")
+        sha, release_dir = await self._build_release(order, repo, mold, version, f"Build {template.replace('_', ' ')} {version} from mold v1")
 
         self._status(oid, "testing", "evaluate", f"testing and starting {version}")
         app = await self._start_gated(order, version, sha, release_dir)
@@ -265,6 +291,7 @@ class OrderPipeline:
         self._status(oid, "discovering", "read_change", "reading the change order")
         with self.ledger.stage("mold", pid, oid, run_id) as stage:
             mold = json.loads((repo.repo / "mold" / "mold.json").read_text(encoding="utf-8"))
+            playbook = PLAYBOOKS[template_of(mold)]
             change = await playbook.read_change(order.get("request_text") or "", endpoint, stage)
             version_number = len(mold["policy"]["versions"]) + 1
             mold = playbook.apply_change(mold, change, order, f"policy-v{version_number}")
@@ -308,7 +335,8 @@ class OrderPipeline:
             if not release_dir.exists() or order is None or run_expired(order):
                 continue
             try:
-                app = await self.supervisor.start(pid, version, release_dir, self._app_env(pid, order), APP_MODULE)
+                app = await self.supervisor.start(pid, version, release_dir, self._app_env(pid, order),
+                                                  app_module(release_template(release_dir)))
             except Exception:  # noqa: BLE001
                 log.exception("could not restore %s %s", pid, version)
                 continue
@@ -316,10 +344,15 @@ class OrderPipeline:
             self.live[pid] = app
 
 
+def release_template(release_dir: Path) -> str:
+    """Which template a release folder holds (its app package)."""
+    return next((name for name in PLAYBOOKS if (release_dir / name).is_dir()), "refund_desk")
+
+
 def code_digest(release_dir: Path) -> str:
     """Hash of the app's code and tests (not its mold/policy data)."""
     digest = hashlib.sha256()
-    for folder in ("refund_desk", "tests"):
+    for folder in (release_template(release_dir), "tests"):
         for path in sorted((release_dir / folder).rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts:
                 digest.update(path.relative_to(release_dir).as_posix().encode())
@@ -355,12 +388,13 @@ def next_version(version: str) -> str:
 
 def _product_readme(mold: dict[str, Any], version: str) -> str:
     versions = ", ".join(v["version"] for v in mold["policy"]["versions"])
+    template = template_of(mold)
     return (
-        f"# {mold.get('client_name') or mold['product_id']}: refund desk\n\n"
+        f"# {mold.get('client_name') or mold['product_id']}: {template.replace('_', ' ')}\n\n"
         f"Built and released by trp2-harness. Current release: {version}. Policy versions: {versions}.\n\n"
         f"- `mold/mold.json`: what this app does and why (rules, parameters with their sources, defaults).\n"
         f"- `mold/policy.json`: the policy as data the app loads.\n"
-        f"- `refund_desk/`: the app. Decisions are plain code (`engine.py`); a model only reads messages "
-        f"(`extract.py`).\n"
-        f"- `tests/`: the builder's tests. The holdout checks live elsewhere.\n"
+        f"- `{template}/`: the app, from the harness's `{template}` template. Decisions are plain code "
+        f"(`engine.py`); a model only reads messages (`extract.py`).\n"
+        f"- `tests/`: the template's tests; the release gate runs them before a version takes traffic.\n"
     )
