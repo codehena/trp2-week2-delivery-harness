@@ -1,6 +1,8 @@
 import asyncio
 import time
 
+import pytest
+
 from harness.traffic.router import LiveTarget
 
 from .conftest import mcp_client, payload
@@ -145,3 +147,30 @@ async def test_app_error_is_answered_not_hung(running):
     async with mcp_client(running.url) as client:
         result = payload(await client.call_tool("deliver", delivery()))
     assert result["status"] == "rejected" and result["summary"] == "app error: RuntimeError"
+
+
+async def test_relay_deadline_cuts_the_wait_short(running):
+    # Larkspur run 2: the router waited 52 s after receiving an item, but Sim Hours' 60 s clock starts when it
+    # sends; slow receipt plus a slow reply call expired 95 answers. A near reply-by answers deferred at once.
+    from harness.traffic.router import REPLY_BY
+
+    async def slow(d):
+        await asyncio.sleep(3)
+        return {"status": "handled", "summary": "done"}
+
+    running.door.registry.set_live("p-1", LiveTarget("v1", slow))
+    token = REPLY_BY.set(time.time() + 0.5)
+    try:
+        started = time.time()
+        result = await running.door.router.deliver({**delivery(), "request_id": "r-deadline"})
+    finally:
+        REPLY_BY.reset(token)
+    assert result["status"] == "deferred" and time.time() - started < 2.0
+
+
+def test_reply_by_reads_the_relay_deadline():
+    from harness.frontdoor.relay import REPLY_MARGIN_S, reply_by
+
+    assert reply_by({"deadline_ms": 1797600503614}) == pytest.approx(1797600503.614 - REPLY_MARGIN_S)
+    assert reply_by({"deadline": "2026-12-18T13:28:23.614000+00:00"}) == pytest.approx(1797600503.614 - REPLY_MARGIN_S)
+    assert reply_by({}) is None

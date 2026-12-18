@@ -31,6 +31,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver.exceptions import ToolError
 
 from harness.config import Settings
+from harness.traffic.router import REPLY_BY
 
 if TYPE_CHECKING:
     from harness.frontdoor.app import FrontDoor
@@ -39,6 +40,23 @@ log = logging.getLogger("harness.relay")
 
 CONTRACT_TOOLS = ("describe", "submit_order", "order_status", "deliver")
 MAX_OUTPUT_BYTES = 64 * 1024
+# Seconds before an item's deadline by which the answer is decided: room for the endpoint_reply call, which
+# took several seconds while Sim Hours was loaded.
+REPLY_MARGIN_S = 12.0
+
+
+def reply_by(item: dict[str, Any]) -> float | None:
+    """The time (epoch seconds) to have an answer for an item, from its deadline_ms or deadline."""
+    deadline_ms = item.get("deadline_ms") if isinstance(item, dict) else None
+    if isinstance(deadline_ms, int | float) and deadline_ms > 0:
+        return deadline_ms / 1000 - REPLY_MARGIN_S
+    deadline = item.get("deadline") if isinstance(item, dict) else None
+    if isinstance(deadline, str) and deadline:
+        from datetime import datetime
+
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(deadline.replace("Z", "+00:00")).timestamp() - REPLY_MARGIN_S
+    return None
 
 
 def _first(item: dict[str, Any], *keys: str) -> Any:
@@ -94,6 +112,7 @@ class RelayLoop:
         self.handled = 0
         self._tasks: set[asyncio.Task[Any]] = set()
         self.wait_s = int(getattr(settings, "relay_wait_s", 15) or 15)
+        self._replies: Client | None = None  # the live connection's reply session (None while reconnecting)
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run(), name="relay")
@@ -128,6 +147,7 @@ class RelayLoop:
                     # One session per poller and one for replies: a reply must never queue behind another
                     # poller's long poll on a shared session (that cost a 5 s health check 10 s).
                     replies = await session()
+                    self._replies = replies
                     poll_sessions = [await session() for _ in range(self.settings.relay_pollers)]
                     log.info("relay connected: %s (%d pollers)", self.settings.relay_url, len(poll_sessions))
                     self._write("connected", {"pollers": len(poll_sessions), "wait_s": self.wait_s})
@@ -140,6 +160,7 @@ class RelayLoop:
                         for task in done:
                             task.result()
                     finally:
+                        self._replies = None
                         for task in pollers:
                             task.cancel()
             except asyncio.CancelledError:
@@ -197,6 +218,7 @@ class RelayLoop:
         started = time.time()
         output: dict[str, Any] | None = None
         error: dict[str, Any] | None = None
+        token = REPLY_BY.set(reply_by(item))
         try:
             output = await self.handle(item)
         except ToolError as exc:
@@ -204,19 +226,21 @@ class RelayLoop:
         except Exception as exc:  # noqa: BLE001
             log.exception("relay item %s failed", message_id)
             error = {"code": "internal_error", "message": f"{type(exc).__name__}: {exc}"[:1000]}
+        finally:
+            REPLY_BY.reset(token)
         if output is not None and len(json.dumps(output, default=str).encode()) > MAX_OUTPUT_BYTES:
             output = {**output, "summary": str(output.get("summary", ""))[:2000]}
         reply = {"message_id": message_id, **({"output": output} if error is None else {"error": error})}
         status: Any = None
         if message_id:
+            until = (reply_by(item) or time.time() + 40) + REPLY_MARGIN_S + 5
             try:
-                result = await client.call_tool("endpoint_reply", json.loads(json.dumps(reply, default=str)))
+                result = await self._send_reply(client, json.loads(json.dumps(reply, default=str)), until)
                 status = _payload(result)
                 if getattr(result, "is_error", False) and error is not None:
                     # The error object may only allow "code".
-                    result = await client.call_tool(
-                        "endpoint_reply", {"message_id": message_id, "error": {"code": error["code"]}}
-                    )
+                    result = await self._send_reply(
+                        client, {"message_id": message_id, "error": {"code": error["code"]}}, until)
                     status = _payload(result)
             except Exception as exc:  # noqa: BLE001
                 status = f"reply failed: {type(exc).__name__}: {exc}"
@@ -226,6 +250,34 @@ class RelayLoop:
             "reply",
             {"message_id": message_id, "ms": round((time.time() - started) * 1000), "reply": reply, "status": status},
         )
+
+    async def _send_reply(self, client: Client, reply: dict[str, Any], until: float) -> Any:
+        """endpoint_reply that survives a dropped connection. Run 2 lost 90 finished answers: the relay
+        reconnected while they were being worked on and their reply session was closed. Try the session the item
+        came with, then the live connection's, then a fresh one-off session, until just after the deadline."""
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                if attempt == 1:
+                    return await client.call_tool("endpoint_reply", reply)
+                live = self._replies
+                if attempt == 2 and live is not None and live is not client:
+                    return await live.call_tool("endpoint_reply", reply)
+                return await self._one_off_reply(reply)
+            except Exception as exc:  # noqa: BLE001
+                if time.time() >= until or attempt >= 5:
+                    raise
+                self._write("reply_retry", {"message_id": reply.get("message_id"), "attempt": attempt,
+                                            "error": f"{type(exc).__name__}: {exc}"[:200]})
+                await asyncio.sleep(min(1.0 * attempt, max(0.0, until - time.time())))
+
+    async def _one_off_reply(self, reply: dict[str, Any]) -> Any:
+        headers = {"Authorization": f"Bearer {self.settings.relay_key}"}
+        async with httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(20.0, connect=10.0)) as http:
+            async with Client(streamable_http_client(self.settings.relay_url, http_client=http),
+                              read_timeout_seconds=20) as client:
+                return await client.call_tool("endpoint_reply", reply)
 
     async def handle(self, item: dict[str, Any]) -> dict[str, Any]:
         kind = str(_first(item, "kind", "type") or "call").lower()

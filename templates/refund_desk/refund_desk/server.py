@@ -61,7 +61,7 @@ def unwrap_envelope(tool: str, payload: Any) -> Any:
 class McpWorld:
     """Calls the world's tools over MCP with the app token. One HTTP client, a session per call."""
 
-    def __init__(self, url: str, token: str, timeout_s: float = 30.0):
+    def __init__(self, url: str, token: str, timeout_s: float = 20.0):
         self.url = url
         self.timeout_s = timeout_s
         self.http = httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=timeout_s)

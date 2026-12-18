@@ -12,7 +12,9 @@ Rules:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +24,11 @@ from harness.store.db import Store
 log = logging.getLogger("harness.traffic")
 
 Handler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+# When the caller must have its answer (epoch seconds). The relay sets it from the item's deadline_ms minus a
+# margin: Sim Hours' 60 s clock starts when it sends the item, not when we receive it, and the reply call itself
+# can be slow when the platform is loaded (Larkspur run 2: 95 replies expired).
+REPLY_BY: contextvars.ContextVar[float | None] = contextvars.ContextVar("reply_by", default=None)
 
 
 @dataclass(frozen=True)
@@ -100,6 +107,9 @@ class DeliveryRouter:
 
         task = asyncio.create_task(target.handler(delivery))
         budget = max(1.0, self.deadline_s - self.safety_margin_s)
+        reply_by = REPLY_BY.get()
+        if reply_by is not None:
+            budget = max(1.0, min(budget, reply_by - time.time()))
         try:
             result = await asyncio.wait_for(asyncio.shield(task), timeout=budget)
         except TimeoutError:

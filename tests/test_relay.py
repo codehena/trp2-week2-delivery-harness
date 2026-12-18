@@ -496,3 +496,45 @@ async def test_reply_does_not_wait_for_a_slow_ack(tmp_path):
         door.store.close()
         server.should_exit = True
         thread.join(timeout=10)
+
+
+async def test_a_reply_survives_a_dropped_session(tmp_path: Path):
+    # Larkspur run 2: the relay reconnected while deliveries were being worked on; their reply session was
+    # closed and 90 finished answers were lost. The reply now falls back to the live session, then a fresh one.
+    from harness.frontdoor.relay import RelayLoop
+
+    class Dead:
+        async def call_tool(self, name, args):
+            raise RuntimeError("Connection closed")
+
+    class Live:
+        def __init__(self):
+            self.sent = []
+
+        async def call_tool(self, name, args):
+            self.sent.append((name, args))
+            return {"status": "accepted"}
+
+    loop = RelayLoop.__new__(RelayLoop)
+    loop.log_path = tmp_path / "relay.jsonl"
+    live = Live()
+    loop._replies = live
+    result = await loop._send_reply(Dead(), {"message_id": "m1", "output": {}}, time.time() + 10)
+    assert result == {"status": "accepted"} and live.sent == [("endpoint_reply", {"message_id": "m1", "output": {}})]
+
+    loop._replies = None
+    fresh = Live()
+
+    async def one_off(reply):
+        return await fresh.call_tool("endpoint_reply", reply)
+
+    loop._one_off_reply = one_off
+    assert await loop._send_reply(Dead(), {"message_id": "m2"}, time.time() + 10) == {"status": "accepted"}
+    async def down(reply):
+        raise RuntimeError("Connection closed")
+
+    loop._one_off_reply = down  # every route down: give up after the deadline, do not hang
+    started = time.time()
+    with pytest.raises(RuntimeError):
+        await loop._send_reply(Dead(), {"message_id": "m3"}, time.time() + 0.5)
+    assert time.time() - started < 3
