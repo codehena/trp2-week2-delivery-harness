@@ -46,7 +46,8 @@ def test_mold_marks_defaults_and_reads_stated_values():
     mold = box_desk.build_mold(order, exchanges, {}, "policy-v1")
     params = mold["policy"]["versions"][0]["params"]
     assert mold["template"] == "box_desk"
-    assert params["approval_limit_cents"]["source"] == "DEFAULT"  # 60 is not the playbook's 50: needs the model
+    assert params["approval_limit_cents"]["value"] == 6000  # read straight from the answer, no model needed
+    assert params["approval_limit_cents"]["read_by"] == "pattern"
     assert params["approval_channel"]["source"] == "conversation"
     assert params["missing_remedy"]["source"] == "DEFAULT" and params["missing_remedy"]["reason"]
     read = {"approval_limit_cents": {"value": 6000, "qa_ids": ["q01"], "quote": "I approve anything over €60"}}
@@ -94,3 +95,12 @@ def test_run1_answers_make_the_right_mold():
     assert params["approval_limit_cents"]["value"] == 29999  # 300.00 itself needs approval
     assert params["office_handling"]["value"] == "approval"
     assert params["spoiled_photo_required"]["value"] is True and params["spoiled_photo_required"]["read_by"] == "pattern"
+
+
+def test_run3_approval_limit_is_read_without_the_model():
+    # Run 3: the model's reading of Aoife's limit was dropped and the EUR 50 default sent LK-4 (299.99) for approval.
+    exchanges = [Exchange("aoife", "approvals?", "Refunds of €300.00 or more need my approval in #accounts before "
+                          "money moves.", 0.0, "q26")]
+    order = {"product_id": "p", "order_id": "o", "client_name": "Larkspur Pantry"}
+    params = box_desk.build_mold(order, exchanges, {}, "policy-v1")["policy"]["versions"][0]["params"]
+    assert params["approval_limit_cents"]["value"] == 29999 and params["approval_limit_cents"]["source"] == "conversation"

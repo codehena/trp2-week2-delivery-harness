@@ -330,6 +330,20 @@ def pattern_read(name: str, exchanges: list[Exchange]) -> tuple[Any, list[str], 
         "spoiled_photo_required": (True, r"spoil[^.]*\bphoto|\bphoto[^.]*spoil|without a photo"),
         "office_handling": ("approval", r"office[^.]*\bapprov"),
     }
+    if name == "approval_limit_cents":
+        # Run 3: Aoife said "Refunds of EUR 300.00 or more need my approval" but the model's reading was dropped and
+        # the EUR 50 default was used. Read the amount straight from an answer that ties it to approval.
+        for exchange in exchanges:
+            for clause in re.split(r"(?<=[.;])\s+", exchange.answer):
+                if "approv" not in clause.lower():
+                    continue
+                if m := re.search(rf"(?:over|above|more than|exceeding|at least|from|of)?\s*{MONEY}", clause.lower()):
+                    cents = int(round(float(m.group(1).replace(",", "")) * 100))
+                    value, _ = _settle(name, cents, clause)
+                    if re.match(r"\s*(at least|from)", m.group(0)):
+                        value = cents - 1
+                    return value, [exchange.qa_id], clause.strip()[:200]
+        return None
     if name not in patterns:
         return None
     value, pattern = patterns[name]
