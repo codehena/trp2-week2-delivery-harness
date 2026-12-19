@@ -26,7 +26,7 @@ cannot hold; they are attached on the submission page as `debrief-<run id>.png` 
 |---|---|---|---|---|
 | Halden Trail (interim) | best of four | see `ledger/halden-trail-*.jsonl` | 95 | `debrief-halden-best` |
 | Larkspur Pantry (Friday) | run 1 | `larkspur-pantry-976829` | 70 | `debrief-larkspur-run1` |
-| Larkspur Pantry (Friday) | run 2 (best, submitted) | `larkspur-pantry-910a75` | 75 | `debrief-larkspur-run2` |
+| Larkspur Pantry (Friday) | run 2 (best, submitted) | [`larkspur-pantry-910a75`](https://github.com/codehena/larkspur-pantry-910a75) | 75 | `debrief-larkspur-run2` |
 | Larkspur Pantry (Friday) | run 3 | `larkspur-pantry-0329b1` | 58 | `debrief-larkspur-run3` |
 
 What the debriefs show, and why: run 1 lost outcome points because the real order lines name meals under `item`,

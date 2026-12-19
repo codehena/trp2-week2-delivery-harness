@@ -73,7 +73,15 @@ tests/                   harness tests
 ```
 
 Product repositories are made by the harness under `var/products/<product>/repo` (one commit per release, by
-`trp2-harness[bot]`, naming its run, order and stage run). Their links are on the submission page.
+`trp2-harness[bot]`, naming its run, order and stage run). The two submitted ones were pushed to GitHub unchanged,
+so their commit ids match `RELEASES.md`:
+
+| Product | Scenario | Repository |
+|---|---|---|
+| `halden-trail-885e89` | Halden Trail (interim) | https://github.com/codehena/halden-trail-885e89 |
+| `larkspur-pantry-910a75` | Larkspur Pantry (Friday) | https://github.com/codehena/larkspur-pantry-910a75 |
+
+The harness itself: https://github.com/codehena/trp2-week2-delivery-harness
 
 ## Credit
 
