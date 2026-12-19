@@ -1,7 +1,8 @@
 # Claims
 
-Each claim names the file that backs it. Run scores come from the Sim Hours debriefs, which our repositories
-cannot hold; they are attached on the submission page as `debrief-<run id>.png` (or PDF) and named below.
+Each claim names the file that backs it. Run scores come from the Sim Hours debriefs; screenshots of each debrief's
+result panel are in `evidence/`, cropped to the page, with the run id visible in the address so it can be matched
+to the ledger.
 
 ## What the harness does
 
@@ -20,15 +21,15 @@ cannot hold; they are attached on the submission page as `debrief-<run id>.png` 
 | 11 | Figures in `RELEASES.md` and `RESULTS.md` are generated from the records, not typed. | `scripts/make_records.py` |
 | 12 | Cost per delivery is about $0.0003 for Larkspur (Haiku reading each ticket) and the mold costs about $0.02 per product. | `RESULTS.md` (from `var/products/*/appdata/model_usage.jsonl` and the ledger) |
 
-## Run results (Sim Hours debriefs, attached)
+## Run results (Sim Hours debriefs, in `evidence/`)
 
 | Scenario | Run | Product | Score | Attachment |
 |---|---|---|---|---|
-| Halden Trail (interim) | run 4 of 4 (best; runs 1-3 scored 58, 90, 94) | [`halden-trail-885e89`](https://github.com/codehena/halden-trail-885e89) | 95 | `debrief-halden-best` |
-| Larkspur Pantry (Friday) | run 1 | `larkspur-pantry-976829` | 70 | `debrief-larkspur-run1` |
-| Larkspur Pantry (Friday) | run 2 (best, submitted) | [`larkspur-pantry-910a75`](https://github.com/codehena/larkspur-pantry-910a75) | 75 | `debrief-larkspur-run2` |
+| Halden Trail (interim) | run 4 of 4 (best; runs 1-3 scored 58, 90, 94) | [`halden-trail-885e89`](https://github.com/codehena/halden-trail-885e89) | 95 | [`evidence/debrief-halden-best.png`](evidence/debrief-halden-best.png) |
+| Larkspur Pantry (Friday) | run 1 | `larkspur-pantry-976829` | 70 | [`evidence/debrief-larkspur-run1.png`](evidence/debrief-larkspur-run1.png) |
+| Larkspur Pantry (Friday) | run 2 (best, submitted) | [`larkspur-pantry-910a75`](https://github.com/codehena/larkspur-pantry-910a75) | 75 | [`evidence/debrief-larkspur-run2.png`](evidence/debrief-larkspur-run2.png) |
 | Larkspur Pantry (Friday) | extra run, 18 Dec 14:31-15:05 UTC | `larkspur-pantry-636ca1` | not recorded (debrief not saved) | none |
-| Larkspur Pantry (Friday) | run 3 | `larkspur-pantry-0329b1` | 58 | `debrief-larkspur-run3` |
+| Larkspur Pantry (Friday) | run 3 | `larkspur-pantry-0329b1` | 58 | [`evidence/debrief-larkspur-run3.png`](evidence/debrief-larkspur-run3.png) |
 
 What the debriefs show, and why: run 1 lost outcome points because the real order lines name meals under `item`,
 which the app did not read (fixed in commit `eab7887`); runs 2 and 3 lost availability and outcome to Sim Hours
