@@ -1,0 +1,23 @@
+[
+  {
+    "title": "Change orders: patterns decide, the model gets 1.5 s",
+    "when": "2026-12-15 (after the first contract checks)",
+    "what": "The change-order reader runs the rule patterns first and gives the mold model at most 1.5 s (HARNESS_CHANGE_MODEL_TIMEOUT_S); the patterns' numbers always win.",
+    "why": "A change order can arrive minutes before the shift ends and deliveries keep coming during the switch. Waiting on a model call (or a failing gateway, as in the first contract check) delayed report_change_live.",
+    "measure": "change_reader"
+  },
+  {
+    "title": "Discovery: one topic per question",
+    "when": "2026-12-16 (commit c571403, between the second and third Halden runs)",
+    "what": "The discovery playbook asks each person short, single-topic questions (about 45) instead of about 20 broad ones.",
+    "why": "The people answer one topic per question and repeat a stock line otherwise; broad questions left hidden requirements unsurfaced.",
+    "measure": "questions"
+  },
+  {
+    "title": "Template chosen per world",
+    "when": "2026-12-18 (commit f7d9430, before the first Larkspur run)",
+    "what": "The pipeline picks the app template from the world's published tools: kitchen_* / orders_subscription_* tools route to box_desk, refunds and returns to refund_desk. The choice is kept in the mold so change orders and restarts use the same one.",
+    "why": "Larkspur Pantry is a meal-box subscription business with different tools and rules from Halden's refunds desk; one template could not serve both.",
+    "measure": "template"
+  }
+]

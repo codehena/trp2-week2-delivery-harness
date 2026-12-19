@@ -1,0 +1,3 @@
+{"at": "2026-12-15 22:46:13 UTC", "request_id": "CK-1", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 7027, "summary": "refunded $2.00 [R1,R5] (policy-v1)"}
+{"at": "2026-12-15 22:46:22 UTC", "request_id": "CK-2", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 6419, "summary": "refunded $2.00 [R1,R5] (policy-v1)"}
+{"at": "2026-12-15 22:46:28 UTC", "request_id": "schedule-1", "kind": "schedule.daily_summary", "version": "1.1.0", "status": "handled", "ms": 1, "summary": "schedule.daily_summary: nothing scheduled for the refund desk"}

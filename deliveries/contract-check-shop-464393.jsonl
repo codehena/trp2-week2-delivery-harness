@@ -1,0 +1,3 @@
+{"at": "2026-12-15 22:36:29 UTC", "request_id": "CK-1", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 2778, "summary": "asked for order number or email [R9] (policy-v1)"}
+{"at": "2026-12-15 22:36:38 UTC", "request_id": "CK-2", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 2436, "summary": "asked for order number or email [R9] (policy-v1)"}
+{"at": "2026-12-15 22:36:44 UTC", "request_id": "schedule-1", "kind": "schedule.daily_summary", "version": "1.1.0", "status": "handled", "ms": 1, "summary": "schedule.daily_summary: nothing scheduled for the refund desk"}

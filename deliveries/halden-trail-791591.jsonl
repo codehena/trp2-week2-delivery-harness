@@ -1,0 +1,47 @@
+{"at": "2026-12-16 09:35:19 UTC", "request_id": "TK-131", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 18937, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:35:26 UTC", "request_id": "TK-101", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 15235, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:35:36 UTC", "request_id": "TK-102", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 21140, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:35:51 UTC", "request_id": "TK-103", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 16797, "summary": "done [R2,R5] (policy-v1)"}
+{"at": "2026-12-16 09:36:06 UTC", "request_id": "TK-104", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 14200, "summary": "handed to a person [R11]: could not match the returned item to a line of the order"}
+{"at": "2026-12-16 09:36:17 UTC", "request_id": "TK-132", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 14246, "summary": "handed to a person [R11]: could not match the returned item to a line of the order"}
+{"at": "2026-12-16 09:36:22 UTC", "request_id": "TK-105", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 9626, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:36:33 UTC", "request_id": "TK-106", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 6377, "summary": "asked for order number or email [R9] (policy-v1)"}
+{"at": "2026-12-16 09:36:44 UTC", "request_id": "TK-107", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 13482, "summary": "done [R1,R5,R8] (policy-v1)"}
+{"at": "2026-12-16 09:36:50 UTC", "request_id": "TK-118", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 16265, "summary": "done [R1,R5,R7] (policy-v1)"}
+{"at": "2026-12-16 09:36:55 UTC", "request_id": "TK-108", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 14594, "summary": "handed to a person [R11]: injury or safety incident"}
+{"at": "2026-12-16 09:37:04 UTC", "request_id": "TK-133", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 10813, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:37:12 UTC", "request_id": "TK-109", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 10914, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:37:21 UTC", "request_id": "TK-119", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 10486, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:37:29 UTC", "request_id": "TK-110", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 12866, "summary": "handed to a person [R11]: 4 returns in the last 90 days"}
+{"at": "2026-12-16 09:37:37 UTC", "request_id": "TK-134", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 12852, "summary": "done [R2,R5] (policy-v1)"}
+{"at": "2026-12-16 09:37:45 UTC", "request_id": "TK-111", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 11934, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:38:03 UTC", "request_id": "TK-112", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 20009, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:38:14 UTC", "request_id": "TK-113", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 23180, "summary": "done [R2,R5] (policy-v1)"}
+{"at": "2026-12-16 09:38:26 UTC", "request_id": "TK-114", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 12997, "summary": "declined [R2]: item: day 61, after day 60"}
+{"at": "2026-12-16 09:38:36 UTC", "request_id": "TK-115", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 15711, "summary": "replacement sent [R3,R5] (policy-v1)"}
+{"at": "2026-12-16 09:38:47 UTC", "request_id": "TK-116", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 15980, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:38:52 UTC", "request_id": "TK-117", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 19299, "summary": "done [R2,R5] (policy-v1)"}
+{"at": "2026-12-16 09:39:05 UTC", "request_id": "TK-135", "kind": "ticket.created", "version": "1.0.0", "status": "handled", "ms": 13949, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:39:44 UTC", "request_id": "TK-120", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 10729, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:40:00 UTC", "request_id": "TK-121", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 16736, "summary": "done [R2,R5] (policy-v2)"}
+{"at": "2026-12-16 09:40:16 UTC", "request_id": "TK-136", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 14095, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:49:31 UTC", "request_id": "TK-137", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 22618, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:49:32 UTC", "request_id": "TK-123", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 25696, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:49:32 UTC", "request_id": "TK-122", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 13793, "summary": "done [R2,R5] (policy-v2)"}
+{"at": "2026-12-16 09:49:43 UTC", "request_id": "TK-124", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 35242, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:50:02 UTC", "request_id": "TK-125", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 19646, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:50:17 UTC", "request_id": "TK-126", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 10598, "summary": "done [R1,R5,R8] (policy-v2)"}
+{"at": "2026-12-16 09:50:34 UTC", "request_id": "TK-127", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 17948, "summary": "handed to a person [R11]: could not match the returned item to a line of the order"}
+{"at": "2026-12-16 09:50:50 UTC", "request_id": "TK-128", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 20158, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:51:25 UTC", "request_id": "TK-129", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 25199, "summary": "handed to a person [R11]: legal threat"}
+{"at": "2026-12-16 09:51:40 UTC", "request_id": "TK-130", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 29773, "summary": "replacement sent [R3,R5] (policy-v2)"}
+{"at": "2026-12-16 09:51:56 UTC", "request_id": "TK-138", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 20382, "summary": "declined [R2]: item: day 70, after day 60"}
+{"at": "2026-12-16 09:52:30 UTC", "request_id": "TK-139", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 49575, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:54:26 UTC", "request_id": "TK-140", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 24505, "summary": "done [R1,R5] (policy-v2)"}
+{"at": "2026-12-16 09:56:41 UTC", "request_id": "again-TK-101", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 1, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:56:42 UTC", "request_id": "again-TK-102", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 2, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:56:44 UTC", "request_id": "again-TK-103", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 1, "summary": "done [R2,R5] (policy-v1)"}
+{"at": "2026-12-16 09:56:45 UTC", "request_id": "again-TK-105", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 1, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:56:47 UTC", "request_id": "again-TK-109", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 1, "summary": "done [R1,R5] (policy-v1)"}
+{"at": "2026-12-16 09:56:47 UTC", "request_id": "again-TK-117", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 2, "summary": "done [R2,R5] (policy-v1)"}
+{"at": "2026-12-16 09:56:48 UTC", "request_id": "again-TK-124", "kind": "ticket.created", "version": "1.1.0", "status": "handled", "ms": 1, "summary": "done [R1,R5] (policy-v2)"}
