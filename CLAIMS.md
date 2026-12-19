@@ -9,7 +9,7 @@ to the ledger.
 | # | Claim | Backed by |
 |---|---|---|
 | 1 | Every product was built by the harness: probe, discover, mold, implement, evaluate, deploy, release, one ledger line per stage. | `ledger/<product>.jsonl`; `src/harness/orders/pipeline.py` |
-| 2 | Every mold follows from a logged conversation; each parameter carries its question ids and quote, or is marked DEFAULT with its reason; each playbook decision carries its reason. | `conversations/<product>/`; `var/products/<product>/repo/mold/mold.json` in each product repository; `src/harness/discovery/` |
+| 2 | Every mold follows from a logged conversation; each parameter carries its question ids and quote, or is marked DEFAULT with its reason; each playbook decision carries its reason. | `conversations/<product>/`; `molds/<product>/mold.json` (copied here from the latest commit of each product repository, `mold/mold.json`); `src/harness/discovery/` |
 | 3 | A model value is accepted only if its quote appears in a cited answer. | `_supported()` in `src/harness/discovery/box_desk.py`; `tests/test_templates.py` |
 | 4 | Each release commit is made by `trp2-harness[bot]` and names its run, order and stage run, and appears in `RELEASES.md` and the ledger. | product repositories (`git log`); `RELEASES.md`; `ledger/releases.jsonl` |
 | 5 | A version takes traffic only after its tests pass (the gate); the ledger records each gate result. | `_gate()` / `_start_gated()` in `pipeline.py`; `evaluate` lines in `ledger/` |

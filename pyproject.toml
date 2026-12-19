@@ -3,7 +3,7 @@ name = "trp2-harness"
 version = "0.1.0"
 description = "TRP2 Week 2 verified delivery harness (Factory contract v1)"
 authors = [
-    { name = "Henok Husen", email = "hhena305@gmail.com" }
+    { name = "Henok Husen" }
 ]
 requires-python = ">=3.12"
 dependencies = [

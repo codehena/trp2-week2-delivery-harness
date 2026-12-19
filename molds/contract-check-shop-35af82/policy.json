@@ -1,0 +1,32 @@
+{
+  "versions": [
+    {
+      "version": "policy-v1",
+      "effective_from": null,
+      "refund_window_days": 30,
+      "late_window_end_days": 60,
+      "defect_cover_days": 365,
+      "label_fee_cents": 0,
+      "incomplete_deduction_pct": 0,
+      "approval_limit_cents": 25000,
+      "repeat_returns_limit": 3,
+      "repeat_returns_days": 90,
+      "approval_channel": "Team Chat",
+      "signature": "Contract check shop Support"
+    },
+    {
+      "version": "policy-v2",
+      "effective_from": "2026-01-05T09:02:30Z",
+      "refund_window_days": 30,
+      "late_window_end_days": 60,
+      "defect_cover_days": 365,
+      "label_fee_cents": 0,
+      "incomplete_deduction_pct": 0,
+      "approval_limit_cents": 25000,
+      "repeat_returns_limit": 3,
+      "repeat_returns_days": 90,
+      "approval_channel": "Team Chat",
+      "signature": "Contract check shop Support"
+    }
+  ]
+}

@@ -9,7 +9,8 @@ version that goes live without stopping traffic.
 - What it claims and what backs it, with the known gaps: [CLAIMS.md](CLAIMS.md)
 - Releases and results (generated from the records): [RELEASES.md](RELEASES.md), [RESULTS.md](RESULTS.md)
 - Records: [ledger/](ledger/) (every stage run of every product), [conversations/](conversations/) (the
-  questions and answers behind each mold), [deliveries/](deliveries/) (each delivery the apps served)
+  questions and answers behind each mold), [molds/](molds/) (each product's mold and policy, copied from its
+  product repository), [deliveries/](deliveries/) (each delivery the apps served)
 
 ## Start it
 

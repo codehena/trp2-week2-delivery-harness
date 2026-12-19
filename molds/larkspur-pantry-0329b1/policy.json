@@ -1,0 +1,40 @@
+{
+  "versions": [
+    {
+      "version": "policy-v1",
+      "effective_from": null,
+      "approval_limit_cents": 5000,
+      "approval_channel": "#accounts",
+      "ops_channel": "#ops",
+      "office_channel": "#office-orders",
+      "missing_remedy": "refund",
+      "spoiled_remedy": "credit",
+      "spoiled_photo_required": true,
+      "office_handling": "approval",
+      "default_tz": "Europe/Dublin",
+      "cutoff_hours_before_delivery": 48,
+      "max_pause_weeks": 0,
+      "merge_duplicates": true,
+      "swap_unknown_allergens": "person",
+      "signature": "The Larkspur Pantry team"
+    },
+    {
+      "version": "policy-v2",
+      "effective_from": "2026-03-10T13:00:00Z",
+      "approval_limit_cents": 2000,
+      "approval_channel": "#accounts",
+      "ops_channel": "#ops",
+      "office_channel": "#office-orders",
+      "missing_remedy": "refund",
+      "spoiled_remedy": "refund",
+      "spoiled_photo_required": true,
+      "office_handling": "approval",
+      "default_tz": "Europe/Dublin",
+      "cutoff_hours_before_delivery": 48,
+      "max_pause_weeks": 0,
+      "merge_duplicates": true,
+      "swap_unknown_allergens": "person",
+      "signature": "The Larkspur Pantry team"
+    }
+  ]
+}

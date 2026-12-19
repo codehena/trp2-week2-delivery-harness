@@ -70,8 +70,8 @@ limits of this (checks in the same repository, no planted-bug record) are in CLA
 
 ## Deployment and the traffic channel
 
-`deploy/supervisor.py` runs each version from its own release folder on its own port; versions of a product share
-one data folder, so a ticket waiting on an approval under 1.0.0 is finished by 1.1.0. `traffic/router.py` keeps
+`src/harness/deploy/supervisor.py` runs each version from its own release folder on its own port; versions of a product share
+one data folder, so a ticket waiting on an approval under 1.0.0 is finished by 1.1.0. `src/harness/traffic/router.py` keeps
 one live pointer per product: a repeated `request_id` returns the stored answer, a concurrent duplicate waits for
 the in-flight one, every answer records `served_by_version`, and an answer not ready by the reply-by time goes out
 as `deferred` while the work finishes in the background (the world is graded on its final state).
